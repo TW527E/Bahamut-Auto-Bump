@@ -1373,18 +1373,23 @@ def login_from_homepage(page: Any, config: dict[str, Any]) -> None:
     submit_selector = str(config["selectors"].get("login_submit", "#form-login button[type='submit'], #form-login input[type='submit'], #btn-login"))
     totp_selector = str(config["selectors"].get("totp", "#input-2sa, input[name='twoStepAuth'], input[name='otp'], input[name='code']"))
     try:
-        user_field = frame.locator(username_selector).first
-        pass_field = frame.locator(password_selector).first
-        user_field.wait_for(state="visible", timeout=timeout)
-        pass_field.wait_for(state="visible", timeout=timeout)
-        user_field.fill(username)
-        pass_field.fill(password)
-        totp_field = frame.locator(totp_selector).first
-        if totp_secret and totp_field.count() and totp_field.is_visible():
-            totp_field.fill(_totp_code(totp_secret))
-        frame.locator(submit_selector).first.click()
+        with _suppress_page_screenshots(page):
+            user_field = frame.locator(username_selector).first
+            pass_field = frame.locator(password_selector).first
+            user_field.wait_for(state="visible", timeout=timeout)
+            pass_field.wait_for(state="visible", timeout=timeout)
+            user_field.fill(username)
+            pass_field.fill(password)
+            totp_field = frame.locator(totp_selector).first
+            if totp_secret and totp_field.count() and totp_field.is_visible():
+                totp_field.fill(_totp_code(totp_secret))
+            frame.locator(submit_selector).first.click()
     except Exception as exc:
-        raise CannotConfirm("Homepage login form layout is not recognized or could not be submitted") from exc
+        # Drop Playwright's raw exception cause: fill() call logs can include
+        # the typed password or live TOTP code.
+        raise CannotConfirm(
+            f"Homepage login form layout is not recognized or could not be submitted ({type(exc).__name__})"
+        ) from None
 
     page.wait_for_timeout(1000)
     try:
@@ -2108,15 +2113,17 @@ def _cloakbrowser_page(config: dict[str, Any], *, use_session: bool = True):
         failed = True
         safe_msg = _redact_proxy_credentials(str(exc))
         if license_exc_type is not None and isinstance(exc, license_exc_type):
+            wrapped = _transfer_error_report(exc, CannotConfirm(f"CloakBrowser license error: {safe_msg}"))
             if safe_msg != str(exc):
-                raise CannotConfirm(f"CloakBrowser license error: {safe_msg}") from None
-            raise CannotConfirm(f"CloakBrowser license error: {safe_msg}") from exc
+                raise wrapped from None
+            raise wrapped from exc
         if "Executable doesn't exist" in str(exc) or "Failed to launch" in str(exc):
+            wrapped = _transfer_error_report(exc, CannotConfirm(f"Could not launch CloakBrowser: {safe_msg}"))
             if safe_msg != str(exc):
-                raise CannotConfirm(f"Could not launch CloakBrowser: {safe_msg}") from None
-            raise CannotConfirm(f"Could not launch CloakBrowser: {safe_msg}") from exc
+                raise wrapped from None
+            raise wrapped from exc
         if safe_msg != str(exc):
-            raise CannotConfirm(f"CloakBrowser failed: {safe_msg}") from None
+            raise _transfer_error_report(exc, CannotConfirm(f"CloakBrowser failed: {safe_msg}")) from None
         raise
     finally:
         if context is not None:
@@ -2159,6 +2166,7 @@ def chrome_page(config: dict[str, Any], *, use_session: bool = True):
     profile = profile_dir(config) if use_session else ""
     with sync_playwright() as playwright:
         browser = None
+        failed = False
         try:
             if profile:
                 # One long-lived profile: cookies (the login and whatever a
@@ -2191,18 +2199,31 @@ def chrome_page(config: dict[str, Any], *, use_session: bool = True):
             finally:
                 with _SESSION_LOCK:
                     _page_session_generation.pop(id(page), None)
-        except Exception as exc:
+        except BaseException as exc:
+            failed = True
             if "Executable doesn't exist" in str(exc) or "Failed to launch" in str(exc):
-                raise CannotConfirm(
-                    "Could not launch system Google Chrome; install google-chrome-stable or set [browser] executable_path"
+                raise _transfer_error_report(
+                    exc,
+                    CannotConfirm(
+                        "Could not launch system Google Chrome; install google-chrome-stable or set [browser] executable_path"
+                    ),
                 ) from exc
             safe_msg = _redact_proxy_credentials(str(exc))
             if safe_msg != str(exc):
-                raise CannotConfirm(f"Browser failed: {safe_msg}") from None
+                raise _transfer_error_report(exc, CannotConfirm(f"Browser failed: {safe_msg}")) from None
             raise
         finally:
             if browser is not None:
-                browser.close()
+                try:
+                    browser.close()
+                except Exception as close_exc:
+                    safe_close = _redact_proxy_credentials(str(close_exc))
+                    if failed:
+                        LOG.warning("Could not close Chrome cleanly: %s", safe_close)
+                    else:
+                        if safe_close != str(close_exc):
+                            raise CannotConfirm(f"Could not close Chrome: {safe_close}") from None
+                        raise
 
 
 def _human_scroll_to_locator(locator: Any) -> None:
@@ -2602,73 +2623,193 @@ def _open_telegram_url(
     return urllib.request.urlopen(request, timeout=timeout)  # noqa: S310 - host allowlisted above
 
 
+_SAFE_URL_QUERY_KEYS = frozenset({"bsn", "snA", "sn", "page"})
+_SENSITIVE_PAGES: set[int] = set()
+TELEGRAM_MAX_MESSAGE_CHARS = 4096
+TELEGRAM_MAX_CAPTION_CHARS = 1024
+TELEGRAM_MAX_PHOTO_BYTES = 10 * 1024 * 1024
+TELEGRAM_MAX_DOCUMENT_BYTES = 50 * 1024 * 1024
+
+
+@contextmanager
+def _suppress_page_screenshots(page: Any):
+    """Prevent screenshot capture while credentials/TOTP may be visible on the page."""
+    pid = id(page)
+    with _SESSION_LOCK:
+        _SENSITIVE_PAGES.add(pid)
+    try:
+        yield
+    finally:
+        with _SESSION_LOCK:
+            _SENSITIVE_PAGES.discard(pid)
+
+
 @dataclass
 class ErrorReport:
     url: str = ""
     title: str = ""
     screenshot_png: bytes | None = None
-    sanitized_html: str = ""
+    dom_summary: str = ""
+    selector_matches: dict[str, dict[str, Any]] | None = None
     body_excerpt: str = ""
     engine: str = ""
 
 
-def _strip_html_scripts(html: str) -> str:
-    """Remove <script> blocks so inline per-account delete tokens (pdel) never leak."""
-    return re.sub(r"(?is)(<script\b[^>]*>).*?(</script\s*>)", r"\1/* removed */\2", html)
+def _transfer_error_report(src: BaseException, dst: BaseException) -> BaseException:
+    report = getattr(src, "_error_report", None)
+    if isinstance(report, ErrorReport) and getattr(dst, "_error_report", None) is None:
+        try:
+            setattr(dst, "_error_report", report)
+        except Exception:
+            pass
+    return dst
+
+
+def _sanitize_url(url: str) -> str:
+    """Keep scheme, host, path and allowlisted Bahamut thread query keys; strip tokens/creds."""
+    cleaned = _redact_proxy_credentials(str(url or "").strip())
+    if not cleaned:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except Exception:
+        return cleaned
+    if not parsed.scheme or not parsed.netloc:
+        return cleaned
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    netloc = f"{host}:{port}" if port is not None else host
+    kept_pairs = [
+        (k, v) for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False)
+        if k in _SAFE_URL_QUERY_KEYS
+    ]
+    query = urllib.parse.urlencode(kept_pairs)
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, query, ""))
 
 
 def _redact_config_secrets(text: str, config: dict[str, Any] | None = None) -> str:
-    """Mask proxy credentials and any configured secrets before logging or uploading."""
+    """Mask proxy credentials (raw + encoded) and any configured secrets before logging/uploading."""
     redacted = _redact_proxy_credentials(text)
     if not isinstance(config, dict):
         return redacted
     account = config.get("account") if isinstance(config.get("account"), dict) else {}
     browser = config.get("browser") if isinstance(config.get("browser"), dict) else {}
     telegram = config.get("telegram") if isinstance(config.get("telegram"), dict) else {}
-    secrets = (
+    secrets: list[str] = []
+    for raw in (
         account.get("password"),
         account.get("totp_secret"),
         browser.get("proxy_password"),
         browser.get("cloakbrowser_license_key"),
         telegram.get("bot_token"),
-    )
-    for raw in secrets:
-        secret = str(raw or "")
-        if len(secret) >= 4 and secret in redacted:
+    ):
+        s = str(raw or "")
+        if len(s) >= 4:
+            secrets.append(s)
+    raw_proxy = str(browser.get("proxy", "")).strip()
+    if raw_proxy:
+        try:
+            parsed_proxy = parse_proxy_url(raw_proxy, allow_socks5_auth=True)
+            pw = str(parsed_proxy.get("password", ""))
+            if len(pw) >= 4:
+                secrets.append(pw)
+        except Exception:
+            pass
+    # Also redact URL-encoded forms of every secret before any truncation.
+    expanded: list[str] = []
+    for s in secrets:
+        expanded.append(s)
+        quoted = urllib.parse.quote(s, safe="")
+        if quoted != s and len(quoted) >= 4:
+            expanded.append(quoted)
+    for secret in sorted(set(expanded), key=len, reverse=True):
+        if secret in redacted:
             redacted = redacted.replace(secret, "***")
     return redacted
 
 
 def _capture_page_diagnostics(page: Any, config: dict[str, Any]) -> ErrorReport:
-    """Best-effort capture of page screenshot, metadata, and sanitized HTML on failure."""
+    """Best-effort capture of safe structural DOM summary, selector matches, and screenshot."""
     report = ErrorReport(engine=browser_engine(config) if isinstance(config.get("browser"), dict) else "")
     try:
-        report.url = _redact_config_secrets(str(getattr(page, "url", "") or ""), config)
+        report.url = _sanitize_url(_redact_config_secrets(str(getattr(page, "url", "") or ""), config))
     except Exception:
         pass
     try:
-        report.title = _redact_config_secrets(str(page.title()), config)
+        report.title = _redact_config_secrets(str(page.title()), config)[:200]
     except Exception:
         pass
+    with _SESSION_LOCK:
+        sensitive = id(page) in _SENSITIVE_PAGES
+    if not sensitive:
+        try:
+            raw_png = page.screenshot(type="png", full_page=False, timeout=5000)
+            if isinstance(raw_png, bytes) and raw_png:
+                report.screenshot_png = raw_png
+        except Exception:
+            pass
     try:
-        raw_png = page.screenshot(type="png", full_page=False, timeout=5000)
-        if isinstance(raw_png, bytes) and raw_png:
-            report.screenshot_png = raw_png
+        body_text = _redact_config_secrets(str(page.locator("body").inner_text(timeout=3000)), config)
+        report.body_excerpt = " ".join(body_text.split())[:800]
     except Exception:
         pass
+    # Capture only safe structural attributes (tag, id, class, name, role, type,
+    # aria-label, data-action) — never <script>, onclick, hidden input values,
+    # data-tippy tokens, or href/src query parameters.
     try:
-        body_text = page.locator("body").inner_text(timeout=3000)
-        report.body_excerpt = _redact_config_secrets(" ".join(str(body_text).split())[:800], config)
+        dom_lines = page.evaluate(
+            """
+            () => {
+              const out = [];
+              const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_ELEMENT);
+              let node = walker.currentNode;
+              while (node && out.length < 300) {
+                const tag = (node.tagName || '').toLowerCase();
+                if (tag && tag !== 'script' && tag !== 'style' && tag !== 'noscript') {
+                  const id = node.id ? '#' + node.id : '';
+                  const cls = typeof node.className === 'string'
+                    ? node.className.trim().split(/\\s+/).filter(Boolean).slice(0, 4).map(c => '.' + c).join('')
+                    : '';
+                  const attrs = [];
+                  for (const attr of ['name', 'role', 'type', 'aria-label', 'data-action']) {
+                    const v = node.getAttribute && node.getAttribute(attr);
+                    if (v) attrs.push(attr + '=' + JSON.stringify(v.slice(0, 60)));
+                  }
+                  if (id || cls || attrs.length || ['form', 'iframe', 'button', 'input', 'textarea', 'section', 'main', 'dialog', 'time'].includes(tag)) {
+                    out.push(`<${tag}${id}${cls}${attrs.length ? ' ' + attrs.join(' ') : ''}>`);
+                  }
+                }
+                node = walker.nextNode();
+              }
+              return out.join('\\n');
+            }
+            """
+        )
+        if isinstance(dom_lines, str) and dom_lines.strip():
+            report.dom_summary = _redact_config_secrets(dom_lines, config)[:20_000]
     except Exception:
         pass
-    try:
-        raw_html = str(page.content())
-        cleaned = _redact_config_secrets(_strip_html_scripts(raw_html), config)
-        if len(cleaned) > 200_000:
-            cleaned = cleaned[:200_000] + "\n<!-- truncated -->"
-        report.sanitized_html = cleaned
-    except Exception:
-        pass
+    selectors = config.get("selectors") if isinstance(config.get("selectors"), dict) else {}
+    if selectors:
+        matches: dict[str, dict[str, Any]] = {}
+        for key, sel in selectors.items():
+            sel_str = str(sel or "").strip()
+            if not sel_str:
+                continue
+            try:
+                loc = page.locator(sel_str)
+                cnt = int(loc.count())
+                vis = bool(loc.first.is_visible()) if cnt > 0 else False
+                matches[str(key)] = {"count": cnt, "first_visible": vis}
+            except Exception as sel_exc:
+                matches[str(key)] = {"error": type(sel_exc).__name__}
+        if matches:
+            report.selector_matches = matches
     return report
 
 
@@ -2699,9 +2840,9 @@ def summarize_error_zh(
             hint = "建議在服務主機執行 --manual-login 親自通過驗證，或透過 /session 上傳新的 session"
         else:
             hint = "建議確認代理出口 IP 狀態，或透過 /session 上傳新的 session"
-    elif isinstance(exc, RateLimited) or "429" in lower or RATE_LIMIT_TITLE in raw:
+    elif isinstance(exc, RateLimited) or "http 429" in lower or RATE_LIMIT_TITLE in raw:
         headline = "觸發巴哈姆特 HTTP 429 限流（系統維修中）"
-        hint = "服務將自動冷卻後重試，無需立即介入"
+        hint = "服務將自動冷卻後重試，無需立即介入" if retry_delay is not None else "請稍後再試"
     elif "cloakbrowser license error" in lower:
         headline = "CloakBrowser 授權金鑰異常或工作階段達上限"
         hint = "請檢查服務帳號的 .cloakbrowser/license.key 或執行 python -m cloakbrowser login"
@@ -2710,25 +2851,25 @@ def summarize_error_zh(
         hint = "請檢查瀏覽器安裝、Xvfb（headless=false）或執行 deploy/install.sh check"
     elif "another bump or cleanup is already running" in lower:
         headline = "已有另一個頂文或清理程序正在執行"
-        hint = "等待目前工作完成後將自動重試"
+        hint = "等待目前工作完成後將自動重試" if retry_delay is not None else "請稍後再試"
     elif kind == "layout" or any(w in lower for w in ("layout", "selector", "timestamp", "post containers", "editor", "submit", "樓層")):
         headline = "巴哈姆特頁面結構或選擇器不匹配（可能已改版）"
-        hint = "請檢視附檔的頁面 HTML 與 [selectors] 設定以更新選擇器"
+        hint = "請檢視附檔的 DOM 結構與選擇器匹配結果以更新 [selectors]"
     elif kind == "auth" or any(w in lower for w in ("login", "cookie", "session", "authenticated", "登入")):
         headline = "巴哈姆特登入狀態失效或自動登入失敗"
         hint = "可透過 /session 上傳新 session，或檢查 [account] 帳密與 TOTP 設定"
     elif "timeout" in lower:
         headline = "頁面載入或操作逾時"
-        hint = "可能是網路／代理延遲或站方回應緩慢，服務將自動重試"
+        hint = "可能是網路／代理延遲或站方回應緩慢，服務將自動重試" if retry_delay is not None else "可能是網路／代理延遲，請稍後再試"
     else:
         headline = f"發生未預期錯誤（{type(exc).__name__}）"
-        hint = "詳細堆疊與頁面紀錄已整理於附檔，可供人工或 AI 排查"
+        hint = "詳細堆疊與頁面結構已整理於附檔，可供人工或 AI 排查"
 
     lines = [
         f"巴哈姆特自動頂文發生問題：{headline}",
         f"類型：{NOTIFICATION_LABELS.get(kind, kind)}（{kind}）",
     ]
-    thread_url = str(((config or {}).get("thread") or {}).get("url", "")).strip()
+    thread_url = _sanitize_url(str(((config or {}).get("thread") or {}).get("url", "")).strip())
     if thread_url:
         lines.append(f"文章：{thread_url}")
     if report is not None:
@@ -2762,7 +2903,9 @@ def build_error_report_document(
     raw_reason = _redact_config_secrets(str(exc), config)
     tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
     safe_tb = _redact_config_secrets(tb, config)
-    selectors = (config or {}).get("selectors") if isinstance((config or {}).get("selectors"), dict) else {}
+    raw_selectors = (config or {}).get("selectors") if isinstance((config or {}).get("selectors"), dict) else {}
+    safe_selectors = {str(k): _redact_config_secrets(str(v), config) for k, v in raw_selectors.items()}
+    safe_thread_url = _sanitize_url(str(((config or {}).get("thread") or {}).get("url", "")))
 
     sections = [
         "# Bahamut Auto Bump 錯誤診斷報告",
@@ -2775,15 +2918,25 @@ def build_error_report_document(
         f"- 錯誤類型：`{kind}`（{NOTIFICATION_LABELS.get(kind, kind)}）",
         f"- 例外類別：`{type(exc).__name__}`",
         f"- 瀏覽器引擎：`{engine}`",
-        f"- 目標文章：`{str(((config or {}).get('thread') or {}).get('url', ''))}`",
+        f"- 目標文章：`{safe_thread_url}`",
         f"- 發生網址：`{report.url if report else ''}`",
         f"- 頁面標題：`{report.title if report else ''}`",
         f"- 原始錯誤：`{raw_reason}`",
         "",
         "## 目前 [selectors] 設定",
         "```json",
-        json.dumps(selectors, ensure_ascii=False, indent=2),
+        json.dumps(safe_selectors, ensure_ascii=False, indent=2),
         "```",
+    ]
+    if report is not None and report.selector_matches:
+        sections += [
+            "",
+            "## 選擇器匹配診斷",
+            "```json",
+            json.dumps(report.selector_matches, ensure_ascii=False, indent=2),
+            "```",
+        ]
+    sections += [
         "",
         "## Traceback（已遮罩敏感資訊）",
         "```text",
@@ -2798,12 +2951,12 @@ def build_error_report_document(
             report.body_excerpt,
             "```",
         ]
-    if report is not None and report.sanitized_html:
+    if report is not None and report.dom_summary:
         sections += [
             "",
-            "## 頁面 HTML（已移除 <script> 並遮罩敏感資訊）",
-            "```html",
-            report.sanitized_html,
+            "## 頁面結構摘要（僅保留安全標籤與屬性，無腳本或表單值）",
+            "```text",
+            report.dom_summary,
             "```",
         ]
     return "\n".join(sections) + "\n"
@@ -2946,11 +3099,15 @@ class TelegramNotifier:
         retry_delay: int | None = None,
         context_label: str = "",
         respect_disabled: bool = True,
-    ) -> None:
-        """Send a Chinese summary (+ screenshot when available) and detailed Markdown report file to admin."""
+    ) -> bool:
+        """Send a Chinese summary (+ screenshot & Markdown report in private chat) to admin.
+
+        Returns True if the summary was delivered (or the notification type is disabled),
+        False if delivery failed so the caller can retry notification on the next loop.
+        """
         if respect_disabled and kind in self.disabled:
             LOG.info("Telegram notification type %s is disabled", kind)
-            return
+            return True
         cfg = config or self.config
         report = getattr(exc, "_error_report", None)
         if not isinstance(report, ErrorReport):
@@ -2958,16 +3115,24 @@ class TelegramNotifier:
         summary = summarize_error_zh(exc, kind, cfg, report, retry_delay=retry_delay)
         if context_label:
             summary = f"{context_label}\n{summary}"
+        prefixed = summary if summary.startswith("❌") else f"❌ {summary}"
+        if len(prefixed) > TELEGRAM_MAX_MESSAGE_CHARS:
+            prefixed = prefixed[: TELEGRAM_MAX_MESSAGE_CHARS - 3] + "..."
         stamp = (now or datetime.now().astimezone()).strftime("%Y%m%d-%H%M%S")
+        is_group = str(self.admin_chat_id).startswith("-")
 
         sent_summary = False
-        if report is not None and report.screenshot_png:
-            caption = summary if summary.startswith("❌") else f"❌ {summary}"
-            if len(caption) <= 1024:
+        if (
+            not is_group
+            and report is not None
+            and report.screenshot_png
+            and len(report.screenshot_png) <= TELEGRAM_MAX_PHOTO_BYTES
+        ):
+            if len(prefixed) <= TELEGRAM_MAX_CAPTION_CHARS:
                 try:
                     self._api_multipart(
                         "sendPhoto",
-                        {"chat_id": self.admin_chat_id, "caption": caption},
+                        {"chat_id": self.admin_chat_id, "caption": prefixed},
                         "photo",
                         f"error-{stamp}.png",
                         report.screenshot_png,
@@ -2980,7 +3145,7 @@ class TelegramNotifier:
                 try:
                     self._api_multipart(
                         "sendPhoto",
-                        {"chat_id": self.admin_chat_id, "caption": caption[:1020] + "..."},
+                        {"chat_id": self.admin_chat_id, "caption": "❌ 錯誤現場截圖（完整中文概要見下則訊息）"},
                         "photo",
                         f"error-{stamp}.png",
                         report.screenshot_png,
@@ -2991,46 +3156,58 @@ class TelegramNotifier:
 
         if not sent_summary:
             if respect_disabled:
-                self.send(kind, summary)
+                sent_summary = self.send(kind, prefixed)
             else:
-                text = summary if summary.startswith("❌") else f"❌ {summary}"
-                self._command_reply(text)
+                sent_summary = self._command_reply(prefixed)
 
-        try:
-            doc_text = build_error_report_document(exc, kind, summary, cfg, report, now=now)
-            self._api_multipart(
-                "sendDocument",
-                {
-                    "chat_id": self.admin_chat_id,
-                    "caption": "📎 詳細錯誤紀錄與頁面結構（已移除腳本並遮罩敏感資訊）",
-                },
-                "document",
-                f"error-report-{stamp}.md",
-                doc_text.encode("utf-8"),
-                "text/markdown; charset=utf-8",
-            )
-        except Exception as upload_exc:
-            LOG.warning("Telegram error report document upload failed: %s", upload_exc)
+        if not is_group:
+            try:
+                doc_text = build_error_report_document(exc, kind, summary, cfg, report, now=now)
+                doc_bytes = doc_text.encode("utf-8")
+                if len(doc_bytes) > TELEGRAM_MAX_DOCUMENT_BYTES:
+                    doc_bytes = doc_bytes[: TELEGRAM_MAX_DOCUMENT_BYTES - 32] + b"\n<!-- truncated -->\n"
+                self._api_multipart(
+                    "sendDocument",
+                    {
+                        "chat_id": self.admin_chat_id,
+                        "caption": "📎 詳細錯誤紀錄與 DOM 結構（已遮罩敏感資訊）",
+                    },
+                    "document",
+                    f"error-report-{stamp}.md",
+                    doc_bytes,
+                    "text/markdown; charset=utf-8",
+                )
+            except Exception as upload_exc:
+                LOG.warning("Telegram error report document upload failed: %s", upload_exc)
+        return sent_summary
 
-    def send(self, kind: str, text: str) -> None:
+    def send(self, kind: str, text: str) -> bool:
         if kind in self.disabled:
             LOG.info("Telegram notification type %s is disabled", kind)
-            return
+            return True
         is_failure = kind in {"error", "auth", "layout", "system"}
         prefix = "✅" if kind == "success" else "❌" if is_failure else ""
         if prefix and not text.startswith(prefix):
             text = f"{prefix} {text}"
+        if len(text) > TELEGRAM_MAX_MESSAGE_CHARS:
+            text = text[: TELEGRAM_MAX_MESSAGE_CHARS - 3] + "..."
         chat_id = self.admin_chat_id if is_failure else self.target_chat_id
         try:
             self._api("sendMessage", {"chat_id": chat_id, "text": text})
+            return True
         except Exception as exc:
             LOG.warning("Telegram notification failed: %s", exc)
+            return False
 
-    def _command_reply(self, text: str) -> None:
+    def _command_reply(self, text: str) -> bool:
+        if len(text) > TELEGRAM_MAX_MESSAGE_CHARS:
+            text = text[: TELEGRAM_MAX_MESSAGE_CHARS - 3] + "..."
         try:
             self._api("sendMessage", {"chat_id": self.admin_chat_id, "text": text})
+            return True
         except Exception as exc:
             LOG.warning("Telegram command reply failed: %s", exc)
+            return False
 
     def _notification_menu(self) -> None:
         try:
@@ -3323,11 +3500,16 @@ class FailureNotice:
     def __init__(self) -> None:
         self.last: tuple[str, str, str] | None = None
 
+    def is_duplicate(self, kind: str, reason: str, day: str) -> bool:
+        return (day, kind, notice_reason(reason)) == self.last
+
+    def record(self, kind: str, reason: str, day: str) -> None:
+        self.last = (day, kind, notice_reason(reason))
+
     def should_send(self, kind: str, reason: str, day: str) -> bool:
-        signature = (day, kind, notice_reason(reason))
-        if signature == self.last:
+        if self.is_duplicate(kind, reason, day):
             return False
-        self.last = signature
+        self.record(kind, reason, day)
         return True
 
     def reset(self) -> None:
@@ -3384,8 +3566,10 @@ def run_loop(config: dict[str, Any]) -> None:
             safe_reason = _redact_config_secrets(str(exc), config)
             LOG.warning("Unable to safely confirm today's status: %s; retrying in %s seconds", safe_reason, int(delay))
             kind = notification_kind(exc)
-            if failures.should_send(kind, safe_reason, now.date().isoformat()):
-                notifier.send_error_report(kind, exc, config=config, now=now, retry_delay=int(delay))
+            day = now.date().isoformat()
+            if not failures.is_duplicate(kind, safe_reason, day):
+                if notifier.send_error_report(kind, exc, config=config, now=now, retry_delay=int(delay)):
+                    failures.record(kind, safe_reason, day)
             sleep_with_telegram(int(delay), notifier)
 
 
@@ -3433,7 +3617,8 @@ def main() -> int:
             notifier.send_error_report(notification_kind(exc), exc, config=locals().get("config"))
         return 2
     except Exception as exc:
-        LOG.exception("Unexpected failure; no bump was attempted unless submission was already verified")
+        safe_tb = _redact_config_secrets(traceback.format_exc(), locals().get("config"))
+        LOG.error("Unexpected failure; no bump was attempted unless submission was already verified:\n%s", safe_tb)
         if notifier is not None:
             notifier.send_error_report("system", exc, config=locals().get("config"))
         return 2

@@ -629,9 +629,9 @@ class ExportAndDiagnoseTests(unittest.TestCase):
         self.assertIn("http://***@127.0.0.1:8888", joined)
         self.assertEqual([u[0] for u in uploads], ["sendDocument", "sendDocument"])
 
-    def test_error_report_captures_screenshot_sanitizes_html_and_uploads_to_telegram(self):
+    def test_error_report_captures_screenshot_sanitizes_dom_and_uploads_to_telegram(self):
         class _DiagPage(FakePage):
-            url = "https://forum.gamer.com.tw/C.php?bsn=1&snA=2"
+            url = "https://forum.gamer.com.tw/post2.php?bsn=1&sn=99&code=SECRET_CODE&pwd=SECRET_PWD"
 
             def title(self):
                 return "巴哈姆特測試頁"
@@ -639,11 +639,17 @@ class ExportAndDiagnoseTests(unittest.TestCase):
             def screenshot(self, **kw):
                 return b"\x89PNG\r\n\x1a\nFAKEPNG"
 
-            def content(self):
-                return "<html><body><div>文章</div><script>pdel('secret_pdel_token')</script></body></html>"
+            def evaluate(self, script, arg=None):
+                return "<main#BH-master>\n<form name=\"frm\">\n<iframe#editor>"
 
             def locator(self, selector):
-                return types.SimpleNamespace(inner_text=lambda timeout=None: "頁面文字內容")
+                if selector == "body":
+                    return types.SimpleNamespace(inner_text=lambda timeout=None: "頁面文字內容 ProxyPass%3D99")
+                visible = selector == "#editor"
+                return types.SimpleNamespace(
+                    count=lambda: 1 if visible else 0,
+                    first=types.SimpleNamespace(is_visible=lambda: visible),
+                )
 
         class _DiagContext(FakeContext):
             def new_page(self):
@@ -659,11 +665,11 @@ class ExportAndDiagnoseTests(unittest.TestCase):
 
         cfg = {
             "account": {"username": "user", "password": "MySuperPassword123", "totp_secret": "MYTOTPSECRET1234"},
-            "thread": {"url": "https://forum.gamer.com.tw/C.php?bsn=1&snA=2"},
+            "thread": {"url": "https://forum.gamer.com.tw/C.php?bsn=1&snA=2&token=LEAKED"},
             "selectors": {"editor": "#editor", "post_submit": "#quick-post"},
             "browser": {
                 "engine": "cloakbrowser",
-                "proxy": "socks5://u:ProxyPass99@127.0.0.1:1080",
+                "proxy": "socks5://u:ProxyPass%3D99@127.0.0.1:1080",
                 "cloakbrowser_license_key": "cb_secret_key_999",
             },
             "schedule": {"timezone": "Asia/Taipei"},
@@ -671,11 +677,13 @@ class ExportAndDiagnoseTests(unittest.TestCase):
         }
         modules = _make_fake_cloakbrowser(browser=_DiagBrowser())
         caught = None
+        # Also test P2 #4: error containing proxy credentials is re-wrapped into CannotConfirm AND preserves _error_report!
         with mock.patch.dict(sys.modules, modules):
             try:
                 with mod.chrome_page(cfg):
-                    raise CannotConfirm(
-                        "Reply editor layout is not recognized; leaked MySuperPassword123 cb_secret_key_999 123456:SECRET_BOT_TOKEN"
+                    raise RuntimeError(
+                        "Reply editor layout is not recognized; socks5://u:ProxyPass%3D99@127.0.0.1:1080 "
+                        "ProxyPass=99 MySuperPassword123 cb_secret_key_999 123456:SECRET_BOT_TOKEN"
                     )
             except CannotConfirm as exc:
                 caught = exc
@@ -684,7 +692,13 @@ class ExportAndDiagnoseTests(unittest.TestCase):
         report = getattr(caught, "_error_report", None)
         self.assertIsInstance(report, mod.ErrorReport)
         self.assertEqual(report.screenshot_png, b"\x89PNG\r\n\x1a\nFAKEPNG")
-        self.assertNotIn("secret_pdel_token", report.sanitized_html)
+        # P1 #1: query tokens code/pwd stripped from captured URL.
+        self.assertEqual(report.url, "https://forum.gamer.com.tw/post2.php?bsn=1&sn=99")
+        self.assertNotIn("SECRET_CODE", report.url)
+        self.assertNotIn("SECRET_PWD", report.url)
+        self.assertNotIn("ProxyPass", report.body_excerpt)
+        self.assertEqual(report.selector_matches["editor"], {"count": 1, "first_visible": True})
+        self.assertEqual(report.selector_matches["post_submit"], {"count": 0, "first_visible": False})
 
         uploads = []
         sent_messages = []
@@ -693,45 +707,72 @@ class ExportAndDiagnoseTests(unittest.TestCase):
         notifier.admin_chat_id = "1"
         notifier.target_chat_id = "-100"
         notifier.disabled = set()
-        notifier.send = lambda kind, text: sent_messages.append((kind, text))
+        notifier.send = lambda kind, text: sent_messages.append((kind, text)) or True
         notifier._api_multipart = lambda method, fields, file_field, filename, content, content_type: uploads.append(
             (method, fields, file_field, filename, content, content_type)
         )
-        notifier.send_error_report("layout", caught, config=cfg, retry_delay=900)
+        ok = notifier.send_error_report("layout", caught, config=cfg, retry_delay=900)
+        self.assertTrue(ok)
 
         self.assertEqual([u[0] for u in uploads], ["sendPhoto", "sendDocument"])
         self.assertEqual(sent_messages, [])
         photo_caption = uploads[0][1]["caption"]
         self.assertIn("頁面結構或選擇器不匹配", photo_caption)
-        self.assertNotIn("MySuperPassword123", photo_caption)
-        self.assertNotIn("cb_secret_key_999", photo_caption)
-        self.assertNotIn("SECRET_BOT_TOKEN", photo_caption)
+        for leaked in ("MySuperPassword123", "cb_secret_key_999", "SECRET_BOT_TOKEN", "ProxyPass", "SECRET_CODE", "LEAKED"):
+            self.assertNotIn(leaked, photo_caption)
 
         doc_text = uploads[1][4].decode("utf-8")
         self.assertIn("## 目前 [selectors] 設定", doc_text)
-        self.assertIn("#quick-post", doc_text)
-        self.assertIn("## 頁面 HTML", doc_text)
-        self.assertNotIn("secret_pdel_token", doc_text)
-        self.assertNotIn("MySuperPassword123", doc_text)
-        self.assertNotIn("cb_secret_key_999", doc_text)
-        self.assertNotIn("SECRET_BOT_TOKEN", doc_text)
+        self.assertIn("## 選擇器匹配診斷", doc_text)
+        self.assertIn("## 頁面結構摘要", doc_text)
+        for leaked in ("MySuperPassword123", "cb_secret_key_999", "SECRET_BOT_TOKEN", "ProxyPass", "SECRET_CODE", "LEAKED"):
+            self.assertNotIn(leaked, doc_text)
+
+        # P1 #2: group admin chat receives text-only summary (no photo, no document).
+        uploads.clear()
+        sent_messages.clear()
+        notifier.admin_chat_id = "-100999"
+        self.assertTrue(notifier.send_error_report("layout", caught, config=cfg))
+        self.assertEqual(uploads, [])
+        self.assertEqual(len(sent_messages), 1)
+
+        # P1 #2: sensitive page suppresses screenshot capture during login.
+        sensitive_page = _DiagPage()
+        with mod._suppress_page_screenshots(sensitive_page):
+            suppressed = mod._capture_page_diagnostics(sensitive_page, cfg)
+        self.assertIsNone(suppressed.screenshot_png)
+
+        # P2 #6: send_error_report returns False when delivery fails so FailureNotice does not record dedup.
+        notifier.admin_chat_id = "1"
+        notifier.send = lambda kind, text: False
+        notifier._api_multipart = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("network down"))
+        self.assertFalse(notifier.send_error_report("layout", caught, config=cfg))
 
         # Disabled kind suppresses both photo and document uploads.
         uploads.clear()
         notifier.disabled = {"layout"}
-        notifier.send_error_report("layout", caught, config=cfg)
+        self.assertTrue(notifier.send_error_report("layout", caught, config=cfg))
         self.assertEqual(uploads, [])
 
-    def test_encode_multipart_and_summarize_error_zh(self):
-        body, ct = mod._encode_multipart({"chat_id": "1"}, "photo", "shot.png", b"PNGDATA", "image/png")
-        self.assertTrue(ct.startswith("multipart/form-data; boundary="))
-        self.assertIn(b'name="chat_id"', body)
-        self.assertIn(b'filename="shot.png"', body)
-        self.assertIn(b"PNGDATA", body)
+    def test_encode_multipart_roundtrip_and_summarize_error_zh(self):
+        from email.parser import BytesParser
+        from email.policy import default as email_policy
+
+        body, ct = mod._encode_multipart({"chat_id": "1", "caption": "中文標題"}, "photo", "shot.png", b"PNGDATA", "image/png")
+        msg = BytesParser(policy=email_policy).parsebytes(f"Content-Type: {ct}\r\nMIME-Version: 1.0\r\n\r\n".encode("ascii") + body)
+        parts = {p.get_param("name", header="content-disposition"): p for p in msg.iter_parts()}
+        self.assertEqual(parts["chat_id"].get_payload(decode=True).decode("utf-8"), "1")
+        self.assertEqual(parts["caption"].get_payload(decode=True).decode("utf-8"), "中文標題")
+        self.assertEqual(parts["photo"].get_filename(), "shot.png")
+        self.assertEqual(parts["photo"].get_payload(decode=True), b"PNGDATA")
 
         self.assertIn("Cloudflare", mod.summarize_error_zh(mod.AntiBotChallenge("blocked"), "auth", {}))
-        self.assertIn("429", mod.summarize_error_zh(mod.RateLimited("429"), "error", {}))
+        self.assertIn("429", mod.summarize_error_zh(mod.RateLimited("HTTP 429"), "error", {}, retry_delay=60))
         self.assertIn("授權金鑰", mod.summarize_error_zh(CannotConfirm("CloakBrowser license error: limit"), "error", {}))
+        # P2 #7: post number containing "429" must NOT be misclassified as HTTP 429 rate limit.
+        post_err = mod.summarize_error_zh(CannotConfirm("Could not read post 14291 before deleting it"), "error", {})
+        self.assertNotIn("HTTP 429", post_err)
+        self.assertNotIn("服務將自動", post_err)
 
     def test_diagnose_skips_plain_http_for_socks5_and_redacts_proxy(self):
         with tempfile.TemporaryDirectory() as tmp:
