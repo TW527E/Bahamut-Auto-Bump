@@ -916,12 +916,20 @@ class AntiBotBehaviorAndDeployTests(unittest.TestCase):
         )
         self.assertEqual(dry_install.returncode, 0, dry_install.stderr)
         self.assertIn("[dry-run]", dry_install.stdout)
+        self.assertIn("Environment=HOME=/opt/Bahamut-Auto-Bump", dry_install.stdout)
 
         dry_update = subprocess.run(
             ["bash", str(script), "update", "--dry-run"], capture_output=True, text=True, check=False
         )
         self.assertEqual(dry_update.returncode, 0, dry_update.stderr)
         self.assertIn("[dry-run]", dry_update.stdout)
+
+        # P1: path traversal like /opt/../etc must be rejected before protected-path checks.
+        traversal = subprocess.run(
+            ["bash", str(script), "install", "--dry-run", "--prefix", "/opt/../etc"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(traversal.returncode, 0)
 
         # P1 #6: purge-data must refuse arbitrary system directory without root marker.
         purge_etc = subprocess.run(

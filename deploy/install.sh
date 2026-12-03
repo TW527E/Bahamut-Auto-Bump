@@ -42,6 +42,7 @@ UPGRADE_DEPS=1
 PURGE_DATA=0
 GROUP_GIVEN=0
 COMMAND=""
+SERVICE_STOPPED_BY_UPDATE=0
 
 # 明確同步的應用程式檔案清單（絕不刪除目標目錄中的使用者自訂設定／設定檔）
 APP_FILES=(
@@ -76,6 +77,10 @@ on_error() {
   local code=$?
   printf '\033[1;31m✘\033[0m 第 %s 行執行失敗（結束碼 %s）；系統可能停在中途狀態，請看上面的訊息再重跑。\n' \
     "${BASH_LINENO[0]:-?}" "$code" >&2
+  if (( SERVICE_STOPPED_BY_UPDATE )) && (( ! DRY_RUN )); then
+    warn "嘗試重新啟動先前運作中的服務：${SERVICE_NAME}.service"
+    systemctl start "${SERVICE_NAME}.service" 2>/dev/null || warn "無法自動重新啟動 ${SERVICE_NAME}.service，請手動檢查。"
+  fi
 }
 trap on_error ERR
 
@@ -222,7 +227,13 @@ validate_paths() {
     [[ "$value" == /* ]] || die "$name 必須是絕對路徑（目前：$value）"
     # 嚴格限制路徑字元，防止 systemd 的 % / $ 展開或命令列注入
     [[ "$value" =~ ^[A-Za-z0-9_./@-]+$ ]] || die "$name 包含不允許字元（僅允許英數字與 / . _ - @，禁止空白、\$、%、引號等）：$value"
+    # 拒絕 .. 路徑穿越段，避免 /opt/../etc 繞過保護目錄檢查
+    [[ ! "$value" =~ (^|/)\.\.(/|$) ]] || die "$name 不能包含 .. 路徑穿越段（目前：$value）"
   done
+  if command -v realpath >/dev/null 2>&1; then
+    PREFIX="$(realpath -m -- "$PREFIX")"
+    CONFIG_FILE="$(realpath -m -- "$CONFIG_FILE")"
+  fi
   [[ "$SERVICE_NAME" =~ ^[A-Za-z0-9_.@-]+$ ]] || die "--service 只允許英數字與 _ . @ -（目前：$SERVICE_NAME）"
   [[ "$SERVICE_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "--user 不是合法的 Linux 帳號名稱（目前：$SERVICE_USER）"
   [[ "$SERVICE_GROUP" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "--group 不是合法的 Linux 群組名稱（目前：$SERVICE_GROUP）"
@@ -230,7 +241,7 @@ validate_paths() {
 
   if [[ "$COMMAND" == "install" || "$COMMAND" == "update" ]]; then
     case "$PREFIX" in
-      /|/etc|/etc/*|/usr|/usr/*|/bin|/sbin|/lib|/lib64|/var|/home/*|/root|/root/*|/run/user/*)
+      /|/etc|/etc/*|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|/lib|/lib/*|/lib64|/lib64/*|/var|/home|/home/*|/root|/root/*|/run/user|/run/user/*)
         die "不允許使用系統或家目錄路徑作為 --prefix：$PREFIX（ProtectHome=true 亦禁止家目錄；請使用如 /opt/Bahamut-Auto-Bump）" ;;
     esac
   fi
@@ -668,8 +679,32 @@ ensure_config() {
 
 ensure_venv() {
   local venv_dir="$PREFIX/.venv"
+  local need_recreate=0
   reject_symlink "$venv_dir"
-  if [[ ! -x "$venv_dir/bin/python" ]]; then
+  if [[ -d "$venv_dir" ]]; then
+    # 安全檢查：若既有 .venv 不是完全由 root 擁有（例如舊版手動安裝交給服務帳號擁有）或
+    # 存在群組／其他人可寫權限，絕不以 root 執行其中的 pip，而是直接安全重建。
+    if [[ ! -x "$venv_dir/bin/python" || ! -x "$venv_dir/bin/pip" ]]; then
+      need_recreate=1
+    elif [[ -n "$(find "$venv_dir" -maxdepth 3 \( ! -user 0 -o -perm /022 \) -print -quit 2>/dev/null || true)" ]]; then
+      warn "偵測到既有 $venv_dir 含有非 root 擁有或非唯讀的檔案，為避免提權風險將重建為 root 擁有的虛擬環境。"
+      need_recreate=1
+    else
+      local vver vmajor vminor
+      vver="$("$venv_dir/bin/python" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || true)"
+      vmajor="${vver%%.*}"
+      vminor="${vver#*.}"
+      if [[ -z "$vmajor" || -z "$vminor" ]] || ! (( vmajor > 3 || (vmajor == 3 && vminor >= 11) )); then
+        warn "既有 $venv_dir 的 Python 版本（${vver:-unknown}）低於 3.11，將以 $PYTHON_BIN 重建。"
+        need_recreate=1
+      fi
+    fi
+  else
+    need_recreate=1
+  fi
+
+  if (( need_recreate )); then
+    [[ -d "$venv_dir" ]] && run rm -rf -- "$venv_dir"
     log "建立 root 擁有的虛擬環境：$venv_dir"
     run "$PYTHON_BIN" -m venv "$venv_dir"
   fi
@@ -760,6 +795,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=$PREFIX
+Environment=HOME=$PREFIX
 ExecStart=$exec_start
 Restart=always
 RestartSec=30
@@ -871,6 +907,7 @@ cmd_update() {
     was_active=1
     log "停止服務：${SERVICE_NAME}.service"
     run systemctl stop "${SERVICE_NAME}.service"
+    SERVICE_STOPPED_BY_UPDATE=1
   elif (( DRY_RUN )); then
     dry_note "systemctl stop ${SERVICE_NAME}.service（若正在執行）"
   fi
@@ -894,9 +931,12 @@ cmd_update() {
 
   if (( DO_START )) && (( was_active || DRY_RUN )); then
     run systemctl restart "${SERVICE_NAME}.service"
+    SERVICE_STOPPED_BY_UPDATE=0
   elif (( DO_START )); then
     run systemctl start "${SERVICE_NAME}.service"
+    SERVICE_STOPPED_BY_UPDATE=0
   else
+    SERVICE_STOPPED_BY_UPDATE=0
     ok "已指定 --no-start，未重啟服務。"
   fi
   print_next_steps
