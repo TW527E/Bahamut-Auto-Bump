@@ -21,8 +21,10 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.parse
 import urllib.request
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time as dt_time, timedelta
@@ -2096,6 +2098,9 @@ def _cloakbrowser_page(config: dict[str, Any], *, use_session: bool = True):
             _page_session_generation[id(page)] = _session_generation
         try:
             yield page
+        except Exception as exc:
+            _attach_error_report(exc, page, config)
+            raise
         finally:
             with _SESSION_LOCK:
                 _page_session_generation.pop(id(page), None)
@@ -2180,6 +2185,9 @@ def chrome_page(config: dict[str, Any], *, use_session: bool = True):
                 _page_session_generation[id(page)] = _session_generation
             try:
                 yield page
+            except Exception as exc:
+                _attach_error_report(exc, page, config)
+                raise
             finally:
                 with _SESSION_LOCK:
                     _page_session_generation.pop(id(page), None)
@@ -2569,7 +2577,13 @@ def scheduled_due(now: datetime, config: dict[str, Any]) -> datetime:
 TELEGRAM_ALLOWED_HOSTS = {"api.telegram.org"}
 
 
-def _open_telegram_url(url: str, *, timeout: int, data: bytes | None = None) -> Any:
+def _open_telegram_url(
+    url: str,
+    *,
+    timeout: int,
+    data: bytes | None = None,
+    headers: dict[str, str] | None = None,
+) -> Any:
     """Open a Telegram URL after verifying it targets an allowlisted host over HTTPS.
 
     _replace_session builds its URL from a file_path returned by the Telegram
@@ -2579,8 +2593,247 @@ def _open_telegram_url(url: str, *, timeout: int, data: bytes | None = None) -> 
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "https" or parsed.hostname not in TELEGRAM_ALLOWED_HOSTS:
         raise RuntimeError(f"Refusing to request non-Telegram URL: {parsed.scheme}://{parsed.hostname}")
-    request = urllib.request.Request(url, data=data, method="POST" if data is not None else "GET")
+    request = urllib.request.Request(
+        url,
+        data=data,
+        headers=headers or {},
+        method="POST" if data is not None else "GET",
+    )
     return urllib.request.urlopen(request, timeout=timeout)  # noqa: S310 - host allowlisted above
+
+
+@dataclass
+class ErrorReport:
+    url: str = ""
+    title: str = ""
+    screenshot_png: bytes | None = None
+    sanitized_html: str = ""
+    body_excerpt: str = ""
+    engine: str = ""
+
+
+def _strip_html_scripts(html: str) -> str:
+    """Remove <script> blocks so inline per-account delete tokens (pdel) never leak."""
+    return re.sub(r"(?is)(<script\b[^>]*>).*?(</script\s*>)", r"\1/* removed */\2", html)
+
+
+def _redact_config_secrets(text: str, config: dict[str, Any] | None = None) -> str:
+    """Mask proxy credentials and any configured secrets before logging or uploading."""
+    redacted = _redact_proxy_credentials(text)
+    if not isinstance(config, dict):
+        return redacted
+    account = config.get("account") if isinstance(config.get("account"), dict) else {}
+    browser = config.get("browser") if isinstance(config.get("browser"), dict) else {}
+    telegram = config.get("telegram") if isinstance(config.get("telegram"), dict) else {}
+    secrets = (
+        account.get("password"),
+        account.get("totp_secret"),
+        browser.get("proxy_password"),
+        browser.get("cloakbrowser_license_key"),
+        telegram.get("bot_token"),
+    )
+    for raw in secrets:
+        secret = str(raw or "")
+        if len(secret) >= 4 and secret in redacted:
+            redacted = redacted.replace(secret, "***")
+    return redacted
+
+
+def _capture_page_diagnostics(page: Any, config: dict[str, Any]) -> ErrorReport:
+    """Best-effort capture of page screenshot, metadata, and sanitized HTML on failure."""
+    report = ErrorReport(engine=browser_engine(config) if isinstance(config.get("browser"), dict) else "")
+    try:
+        report.url = _redact_config_secrets(str(getattr(page, "url", "") or ""), config)
+    except Exception:
+        pass
+    try:
+        report.title = _redact_config_secrets(str(page.title()), config)
+    except Exception:
+        pass
+    try:
+        raw_png = page.screenshot(type="png", full_page=False, timeout=5000)
+        if isinstance(raw_png, bytes) and raw_png:
+            report.screenshot_png = raw_png
+    except Exception:
+        pass
+    try:
+        body_text = page.locator("body").inner_text(timeout=3000)
+        report.body_excerpt = _redact_config_secrets(" ".join(str(body_text).split())[:800], config)
+    except Exception:
+        pass
+    try:
+        raw_html = str(page.content())
+        cleaned = _redact_config_secrets(_strip_html_scripts(raw_html), config)
+        if len(cleaned) > 200_000:
+            cleaned = cleaned[:200_000] + "\n<!-- truncated -->"
+        report.sanitized_html = cleaned
+    except Exception:
+        pass
+    return report
+
+
+def _attach_error_report(exc: BaseException, page: Any, config: dict[str, Any]) -> None:
+    if not isinstance(exc, Exception) or getattr(exc, "_error_report", None) is not None:
+        return
+    try:
+        setattr(exc, "_error_report", _capture_page_diagnostics(page, config))
+    except Exception:
+        pass
+
+
+def summarize_error_zh(
+    exc: Exception,
+    kind: str,
+    config: dict[str, Any] | None = None,
+    report: ErrorReport | None = None,
+    *,
+    retry_delay: int | None = None,
+) -> str:
+    """Build a concise Traditional Chinese summary of a failure for Telegram alerts."""
+    raw = _redact_config_secrets(str(exc), config)
+    lower = raw.lower()
+    hint = ""
+    if isinstance(exc, AntiBotChallenge):
+        headline = "觸發 Cloudflare 人機驗證阻擋"
+        if config and profile_dir(config):
+            hint = "建議在服務主機執行 --manual-login 親自通過驗證，或透過 /session 上傳新的 session"
+        else:
+            hint = "建議確認代理出口 IP 狀態，或透過 /session 上傳新的 session"
+    elif isinstance(exc, RateLimited) or "429" in lower or RATE_LIMIT_TITLE in raw:
+        headline = "觸發巴哈姆特 HTTP 429 限流（系統維修中）"
+        hint = "服務將自動冷卻後重試，無需立即介入"
+    elif "cloakbrowser license error" in lower:
+        headline = "CloakBrowser 授權金鑰異常或工作階段達上限"
+        hint = "請檢查服務帳號的 .cloakbrowser/license.key 或執行 python -m cloakbrowser login"
+    elif "could not launch" in lower or "executable doesn't exist" in lower:
+        headline = "瀏覽器啟動失敗（找不到執行檔或顯示環境異常）"
+        hint = "請檢查瀏覽器安裝、Xvfb（headless=false）或執行 deploy/install.sh check"
+    elif "another bump or cleanup is already running" in lower:
+        headline = "已有另一個頂文或清理程序正在執行"
+        hint = "等待目前工作完成後將自動重試"
+    elif kind == "layout" or any(w in lower for w in ("layout", "selector", "timestamp", "post containers", "editor", "submit", "樓層")):
+        headline = "巴哈姆特頁面結構或選擇器不匹配（可能已改版）"
+        hint = "請檢視附檔的頁面 HTML 與 [selectors] 設定以更新選擇器"
+    elif kind == "auth" or any(w in lower for w in ("login", "cookie", "session", "authenticated", "登入")):
+        headline = "巴哈姆特登入狀態失效或自動登入失敗"
+        hint = "可透過 /session 上傳新 session，或檢查 [account] 帳密與 TOTP 設定"
+    elif "timeout" in lower:
+        headline = "頁面載入或操作逾時"
+        hint = "可能是網路／代理延遲或站方回應緩慢，服務將自動重試"
+    else:
+        headline = f"發生未預期錯誤（{type(exc).__name__}）"
+        hint = "詳細堆疊與頁面紀錄已整理於附檔，可供人工或 AI 排查"
+
+    lines = [
+        f"巴哈姆特自動頂文發生問題：{headline}",
+        f"類型：{NOTIFICATION_LABELS.get(kind, kind)}（{kind}）",
+    ]
+    thread_url = str(((config or {}).get("thread") or {}).get("url", "")).strip()
+    if thread_url:
+        lines.append(f"文章：{thread_url}")
+    if report is not None:
+        if report.url and report.url != thread_url:
+            lines.append(f"當下網址：{report.url}")
+        if report.title:
+            lines.append(f"頁面標題：{report.title}")
+    short_raw = raw if len(raw) <= 280 else raw[:277] + "..."
+    if short_raw:
+        lines.append(f"原因：{short_raw}")
+    if hint:
+        lines.append(f"建議：{hint}")
+    if retry_delay is not None:
+        lines.append(f"（同樣的問題今天不再重複通知，服務仍會重試，下次約 {int(retry_delay)} 秒後）")
+    return "\n".join(lines)
+
+
+def build_error_report_document(
+    exc: Exception,
+    kind: str,
+    summary_zh: str,
+    config: dict[str, Any] | None = None,
+    report: ErrorReport | None = None,
+    now: datetime | None = None,
+) -> str:
+    """Build a structured, sanitized Markdown diagnostic report for humans or AI assistants."""
+    ts = (now or datetime.now().astimezone()).isoformat()
+    engine = report.engine if (report and report.engine) else (
+        browser_engine(config) if isinstance((config or {}).get("browser"), dict) else "unknown"
+    )
+    raw_reason = _redact_config_secrets(str(exc), config)
+    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    safe_tb = _redact_config_secrets(tb, config)
+    selectors = (config or {}).get("selectors") if isinstance((config or {}).get("selectors"), dict) else {}
+
+    sections = [
+        "# Bahamut Auto Bump 錯誤診斷報告",
+        "",
+        "## 中文概要",
+        summary_zh,
+        "",
+        "## 基本資訊",
+        f"- 發生時間：`{ts}`",
+        f"- 錯誤類型：`{kind}`（{NOTIFICATION_LABELS.get(kind, kind)}）",
+        f"- 例外類別：`{type(exc).__name__}`",
+        f"- 瀏覽器引擎：`{engine}`",
+        f"- 目標文章：`{str(((config or {}).get('thread') or {}).get('url', ''))}`",
+        f"- 發生網址：`{report.url if report else ''}`",
+        f"- 頁面標題：`{report.title if report else ''}`",
+        f"- 原始錯誤：`{raw_reason}`",
+        "",
+        "## 目前 [selectors] 設定",
+        "```json",
+        json.dumps(selectors, ensure_ascii=False, indent=2),
+        "```",
+        "",
+        "## Traceback（已遮罩敏感資訊）",
+        "```text",
+        safe_tb.strip(),
+        "```",
+    ]
+    if report is not None and report.body_excerpt:
+        sections += [
+            "",
+            "## 頁面文字摘錄",
+            "```text",
+            report.body_excerpt,
+            "```",
+        ]
+    if report is not None and report.sanitized_html:
+        sections += [
+            "",
+            "## 頁面 HTML（已移除 <script> 並遮罩敏感資訊）",
+            "```html",
+            report.sanitized_html,
+            "```",
+        ]
+    return "\n".join(sections) + "\n"
+
+
+def _encode_multipart(
+    fields: dict[str, str],
+    file_field: str,
+    filename: str,
+    content: bytes,
+    content_type: str,
+) -> tuple[bytes, str]:
+    """Encode a multipart/form-data payload using the standard library."""
+    boundary = f"----BahamutAutoBump{uuid.uuid4().hex}"
+    chunks: list[bytes] = []
+    for name, value in fields.items():
+        chunks.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+            f"{value}\r\n".encode("utf-8")
+        )
+    safe_name = filename.replace('"', "_")
+    chunks.append(
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="{file_field}"; filename="{safe_name}"\r\n'
+        f"Content-Type: {content_type}\r\n\r\n".encode("utf-8")
+    )
+    chunks.append(content)
+    chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
 
 
 NOTIFICATION_LABELS = {
@@ -2665,6 +2918,99 @@ class TelegramNotifier:
         if not payload.get("ok"):
             raise RuntimeError(str(payload))
         return payload
+
+    def _api_multipart(
+        self,
+        method: str,
+        fields: dict[str, str],
+        file_field: str,
+        filename: str,
+        content: bytes,
+        content_type: str,
+    ) -> dict[str, Any]:
+        url = f"https://api.telegram.org/bot{self.token}/{method}"
+        body, header_ct = _encode_multipart(fields, file_field, filename, content, content_type)
+        with _open_telegram_url(url, timeout=30, data=body, headers={"Content-Type": header_ct}) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        if not payload.get("ok"):
+            raise RuntimeError(str(payload))
+        return payload
+
+    def send_error_report(
+        self,
+        kind: str,
+        exc: Exception,
+        *,
+        config: dict[str, Any] | None = None,
+        now: datetime | None = None,
+        retry_delay: int | None = None,
+        context_label: str = "",
+        respect_disabled: bool = True,
+    ) -> None:
+        """Send a Chinese summary (+ screenshot when available) and detailed Markdown report file to admin."""
+        if respect_disabled and kind in self.disabled:
+            LOG.info("Telegram notification type %s is disabled", kind)
+            return
+        cfg = config or self.config
+        report = getattr(exc, "_error_report", None)
+        if not isinstance(report, ErrorReport):
+            report = None
+        summary = summarize_error_zh(exc, kind, cfg, report, retry_delay=retry_delay)
+        if context_label:
+            summary = f"{context_label}\n{summary}"
+        stamp = (now or datetime.now().astimezone()).strftime("%Y%m%d-%H%M%S")
+
+        sent_summary = False
+        if report is not None and report.screenshot_png:
+            caption = summary if summary.startswith("❌") else f"❌ {summary}"
+            if len(caption) <= 1024:
+                try:
+                    self._api_multipart(
+                        "sendPhoto",
+                        {"chat_id": self.admin_chat_id, "caption": caption},
+                        "photo",
+                        f"error-{stamp}.png",
+                        report.screenshot_png,
+                        "image/png",
+                    )
+                    sent_summary = True
+                except Exception as upload_exc:
+                    LOG.warning("Telegram error screenshot upload failed: %s", upload_exc)
+            else:
+                try:
+                    self._api_multipart(
+                        "sendPhoto",
+                        {"chat_id": self.admin_chat_id, "caption": caption[:1020] + "..."},
+                        "photo",
+                        f"error-{stamp}.png",
+                        report.screenshot_png,
+                        "image/png",
+                    )
+                except Exception as upload_exc:
+                    LOG.warning("Telegram error screenshot upload failed: %s", upload_exc)
+
+        if not sent_summary:
+            if respect_disabled:
+                self.send(kind, summary)
+            else:
+                text = summary if summary.startswith("❌") else f"❌ {summary}"
+                self._command_reply(text)
+
+        try:
+            doc_text = build_error_report_document(exc, kind, summary, cfg, report, now=now)
+            self._api_multipart(
+                "sendDocument",
+                {
+                    "chat_id": self.admin_chat_id,
+                    "caption": "📎 詳細錯誤紀錄與頁面結構（已移除腳本並遮罩敏感資訊）",
+                },
+                "document",
+                f"error-report-{stamp}.md",
+                doc_text.encode("utf-8"),
+                "text/markdown; charset=utf-8",
+            )
+        except Exception as upload_exc:
+            LOG.warning("Telegram error report document upload failed: %s", upload_exc)
 
     def send(self, kind: str, text: str) -> None:
         if kind in self.disabled:
@@ -2897,14 +3243,26 @@ class TelegramNotifier:
                     test_imported_session(self.config)
                     self._command_reply("Cookie/session 測試成功，巴哈姆特目前仍是登入狀態。")
                 except Exception as exc:
-                    self._command_reply(f"Cookie/session 測試失敗：{_redact_proxy_credentials(str(exc))}")
+                    self.send_error_report(
+                        notification_kind(exc),
+                        exc,
+                        config=self.config,
+                        context_label="【Cookie/session 測試失敗】",
+                        respect_disabled=False,
+                    )
             elif name == "/test_login":
                 self._command_reply("收到，正在測試自動登入，大約需要一分鐘，完成後會回覆結果。")
                 try:
                     test_automatic_login(self.config)
                     self._command_reply("自動登入測試成功，已從巴哈姆特首頁登入。")
                 except Exception as exc:
-                    self._command_reply(f"自動登入測試失敗：{_redact_proxy_credentials(str(exc))}")
+                    self.send_error_report(
+                        notification_kind(exc),
+                        exc,
+                        config=self.config,
+                        context_label="【自動登入測試失敗】",
+                        respect_disabled=False,
+                    )
             elif name in {"/set_message", "/set_bump_message"}:
                 try:
                     self._set_message(arg_text)
@@ -3023,14 +3381,11 @@ def run_loop(config: dict[str, Any]) -> None:
         except Exception as exc:
             consecutive_failures += 1
             delay = _retry_delay_seconds(config, consecutive_failures)
-            safe_reason = _redact_proxy_credentials(str(exc))
+            safe_reason = _redact_config_secrets(str(exc), config)
             LOG.warning("Unable to safely confirm today's status: %s; retrying in %s seconds", safe_reason, int(delay))
             kind = notification_kind(exc)
-            hint = ""
-            if isinstance(exc, AntiBotChallenge) and profile_dir(config):
-                hint = "\n處理方式：在服務主機執行 --manual-login，於一般 Chrome 視窗親自通過驗證後關閉視窗"
             if failures.should_send(kind, safe_reason, now.date().isoformat()):
-                notifier.send(kind, f"巴哈姆特自動頂文發生問題\n文章：{config['thread']['url']}\n類型：{kind}\n原因：{safe_reason}{hint}\n（同樣的問題今天不再重複通知，服務仍會重試，下次約 {int(delay)} 秒後）")
+                notifier.send_error_report(kind, exc, config=config, now=now, retry_delay=int(delay))
             sleep_with_telegram(int(delay), notifier)
 
 
@@ -3072,15 +3427,15 @@ def main() -> int:
             run_loop(config)
         return 0
     except (ConfigError, CannotConfirm) as exc:
-        safe_reason = _redact_proxy_credentials(str(exc))
+        safe_reason = _redact_config_secrets(str(exc), locals().get("config"))
         LOG.error("%s", safe_reason)
         if notifier is not None:
-            notifier.send(notification_kind(exc), f"巴哈姆特自動頂文發生問題\n原因：{safe_reason}")
+            notifier.send_error_report(notification_kind(exc), exc, config=locals().get("config"))
         return 2
-    except Exception:
+    except Exception as exc:
         LOG.exception("Unexpected failure; no bump was attempted unless submission was already verified")
         if notifier is not None:
-            notifier.send("system", "巴哈姆特自動頂文發生未預期錯誤，請查看服務日誌。")
+            notifier.send_error_report("system", exc, config=locals().get("config"))
         return 2
 
 

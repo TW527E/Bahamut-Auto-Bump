@@ -602,14 +602,19 @@ class ExportAndDiagnoseTests(unittest.TestCase):
 
     def test_telegram_test_commands_redact_proxy_credentials(self):
         events = []
+        uploads = []
         notifier = mod.TelegramNotifier.__new__(mod.TelegramNotifier)
         notifier.config = {}
         notifier.admin_chat_id = "1"
         notifier.admin_user_ids = set()
+        notifier.disabled = set()
         notifier.offset = 0
         notifier.awaiting_session = False
         notifier._write_state = lambda: None
         notifier._command_reply = lambda text: events.append(text)
+        notifier._api_multipart = lambda method, fields, file_field, filename, content, content_type: uploads.append(
+            (method, fields, filename, content.decode("utf-8", "replace"))
+        )
         notifier._api = lambda method, params: {"result": [
             {"update_id": 1, "message": {"chat": {"id": 1}, "from": {"id": 1}, "text": "/test_cookie"}},
             {"update_id": 2, "message": {"chat": {"id": 1}, "from": {"id": 1}, "text": "/test_login"}},
@@ -617,11 +622,116 @@ class ExportAndDiagnoseTests(unittest.TestCase):
         with mock.patch.object(mod, "test_imported_session", side_effect=CannotConfirm("socks5://u:pw1@127.0.0.1:1080")), \
              mock.patch.object(mod, "test_automatic_login", side_effect=CannotConfirm("http://u:pw2@127.0.0.1:8888")):
             notifier.poll_commands()
-        joined = "\n".join(events)
+        joined = "\n".join(events) + "\n" + "\n".join(item[3] for item in uploads)
         self.assertNotIn("pw1", joined)
         self.assertNotIn("pw2", joined)
         self.assertIn("socks5://***@127.0.0.1:1080", joined)
         self.assertIn("http://***@127.0.0.1:8888", joined)
+        self.assertEqual([u[0] for u in uploads], ["sendDocument", "sendDocument"])
+
+    def test_error_report_captures_screenshot_sanitizes_html_and_uploads_to_telegram(self):
+        class _DiagPage(FakePage):
+            url = "https://forum.gamer.com.tw/C.php?bsn=1&snA=2"
+
+            def title(self):
+                return "巴哈姆特測試頁"
+
+            def screenshot(self, **kw):
+                return b"\x89PNG\r\n\x1a\nFAKEPNG"
+
+            def content(self):
+                return "<html><body><div>文章</div><script>pdel('secret_pdel_token')</script></body></html>"
+
+            def locator(self, selector):
+                return types.SimpleNamespace(inner_text=lambda timeout=None: "頁面文字內容")
+
+        class _DiagContext(FakeContext):
+            def new_page(self):
+                page = _DiagPage()
+                self.pages.append(page)
+                return page
+
+        class _DiagBrowser(FakeBrowser):
+            def new_context(self, **kwargs):
+                ctx = _DiagContext()
+                self.contexts.append(ctx)
+                return ctx
+
+        cfg = {
+            "account": {"username": "user", "password": "MySuperPassword123", "totp_secret": "MYTOTPSECRET1234"},
+            "thread": {"url": "https://forum.gamer.com.tw/C.php?bsn=1&snA=2"},
+            "selectors": {"editor": "#editor", "post_submit": "#quick-post"},
+            "browser": {
+                "engine": "cloakbrowser",
+                "proxy": "socks5://u:ProxyPass99@127.0.0.1:1080",
+                "cloakbrowser_license_key": "cb_secret_key_999",
+            },
+            "schedule": {"timezone": "Asia/Taipei"},
+            "telegram": {"bot_token": "123456:SECRET_BOT_TOKEN", "target_chat_id": "-100", "admin_chat_id": "1"},
+        }
+        modules = _make_fake_cloakbrowser(browser=_DiagBrowser())
+        caught = None
+        with mock.patch.dict(sys.modules, modules):
+            try:
+                with mod.chrome_page(cfg):
+                    raise CannotConfirm(
+                        "Reply editor layout is not recognized; leaked MySuperPassword123 cb_secret_key_999 123456:SECRET_BOT_TOKEN"
+                    )
+            except CannotConfirm as exc:
+                caught = exc
+
+        self.assertIsNotNone(caught)
+        report = getattr(caught, "_error_report", None)
+        self.assertIsInstance(report, mod.ErrorReport)
+        self.assertEqual(report.screenshot_png, b"\x89PNG\r\n\x1a\nFAKEPNG")
+        self.assertNotIn("secret_pdel_token", report.sanitized_html)
+
+        uploads = []
+        sent_messages = []
+        notifier = mod.TelegramNotifier.__new__(mod.TelegramNotifier)
+        notifier.config = cfg
+        notifier.admin_chat_id = "1"
+        notifier.target_chat_id = "-100"
+        notifier.disabled = set()
+        notifier.send = lambda kind, text: sent_messages.append((kind, text))
+        notifier._api_multipart = lambda method, fields, file_field, filename, content, content_type: uploads.append(
+            (method, fields, file_field, filename, content, content_type)
+        )
+        notifier.send_error_report("layout", caught, config=cfg, retry_delay=900)
+
+        self.assertEqual([u[0] for u in uploads], ["sendPhoto", "sendDocument"])
+        self.assertEqual(sent_messages, [])
+        photo_caption = uploads[0][1]["caption"]
+        self.assertIn("頁面結構或選擇器不匹配", photo_caption)
+        self.assertNotIn("MySuperPassword123", photo_caption)
+        self.assertNotIn("cb_secret_key_999", photo_caption)
+        self.assertNotIn("SECRET_BOT_TOKEN", photo_caption)
+
+        doc_text = uploads[1][4].decode("utf-8")
+        self.assertIn("## 目前 [selectors] 設定", doc_text)
+        self.assertIn("#quick-post", doc_text)
+        self.assertIn("## 頁面 HTML", doc_text)
+        self.assertNotIn("secret_pdel_token", doc_text)
+        self.assertNotIn("MySuperPassword123", doc_text)
+        self.assertNotIn("cb_secret_key_999", doc_text)
+        self.assertNotIn("SECRET_BOT_TOKEN", doc_text)
+
+        # Disabled kind suppresses both photo and document uploads.
+        uploads.clear()
+        notifier.disabled = {"layout"}
+        notifier.send_error_report("layout", caught, config=cfg)
+        self.assertEqual(uploads, [])
+
+    def test_encode_multipart_and_summarize_error_zh(self):
+        body, ct = mod._encode_multipart({"chat_id": "1"}, "photo", "shot.png", b"PNGDATA", "image/png")
+        self.assertTrue(ct.startswith("multipart/form-data; boundary="))
+        self.assertIn(b'name="chat_id"', body)
+        self.assertIn(b'filename="shot.png"', body)
+        self.assertIn(b"PNGDATA", body)
+
+        self.assertIn("Cloudflare", mod.summarize_error_zh(mod.AntiBotChallenge("blocked"), "auth", {}))
+        self.assertIn("429", mod.summarize_error_zh(mod.RateLimited("429"), "error", {}))
+        self.assertIn("授權金鑰", mod.summarize_error_zh(CannotConfirm("CloakBrowser license error: limit"), "error", {}))
 
     def test_diagnose_skips_plain_http_for_socks5_and_redacts_proxy(self):
         with tempfile.TemporaryDirectory() as tmp:
