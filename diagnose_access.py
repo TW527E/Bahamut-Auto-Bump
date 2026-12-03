@@ -18,7 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from bahamut_auto_bump import _first_visible, browser_proxy, chrome_page, load_config
+from bahamut_auto_bump import _first_visible, _redact_proxy_credentials, browser_engine, browser_proxy, chrome_page, load_config
 
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36"
 HEADERS = ("server", "cf-ray", "cf-mitigated", "cf-cache-status", "retry-after", "location")
@@ -86,7 +86,7 @@ def browser_visit(config: dict[str, Any], url: str, label: str, output: Path, *,
             result["status"] = response.status if response else None
             result["headers"] = {name: response.headers.get(name) for name in HEADERS if response and response.headers.get(name)}
         except Exception as exc:
-            result["goto_error"] = repr(exc)
+            result["goto_error"] = _redact_proxy_credentials(repr(exc))
         for moment, wait_ms in (("on_load", 0), ("after_15s", 15000)):
             page.wait_for_timeout(wait_ms)
             snapshot: dict[str, Any] = {"final_url": page.url}
@@ -95,13 +95,13 @@ def browser_visit(config: dict[str, Any], url: str, label: str, output: Path, *,
                 snapshot["login_trigger_visible"] = _first_visible(page, LOGIN_TRIGGER) is not None
                 snapshot["body_start"] = page.locator("body").inner_text(timeout=5000)[:300]
             except Exception as exc:
-                snapshot["error"] = repr(exc)
+                snapshot["error"] = _redact_proxy_credentials(repr(exc))
             stem = output / f"{label}-{moment}"
             try:
                 page.screenshot(path=f"{stem}.png", full_page=False)
                 Path(f"{stem}.html").write_text(_strip_scripts(page.content()), encoding="utf-8")
             except Exception as exc:
-                snapshot["capture_error"] = repr(exc)
+                snapshot["capture_error"] = _redact_proxy_credentials(repr(exc))
             result[moment] = snapshot
     return result
 
@@ -120,7 +120,11 @@ def main() -> int:
     homepage = str(config["browser"].get("homepage_url", "https://www.gamer.com.tw/"))
     thread = str(config["thread"]["url"])
 
-    report: dict[str, Any] = {"time": datetime.now().astimezone().isoformat(), "headless": config["browser"].get("headless", True)}
+    report: dict[str, Any] = {
+        "time": datetime.now().astimezone().isoformat(),
+        "engine": browser_engine(config),
+        "headless": config["browser"].get("headless", True),
+    }
     report["session_file"] = session_summary(str(config["browser"].get("storage_state", "")).strip())
     proxy = browser_proxy(config)
     http_proxy = ""
@@ -130,9 +134,31 @@ def main() -> int:
         if proxy.get("username"):
             credentials = urllib.parse.quote(proxy["username"], safe="") + ":" + urllib.parse.quote(proxy.get("password", ""), safe="") + "@"
         http_proxy = f"{parsed.scheme}://{credentials}{parsed.netloc}"
-    report["browser_proxy"] = proxy["server"] if proxy else None
-    report["plain_http_via"] = "proxy" if http_proxy else "direct"
-    report["plain_http"] = [plain_http(homepage, http_proxy), plain_http(thread, http_proxy)]
+    report["browser_proxy"] = _redact_proxy_credentials(proxy["server"]) if proxy else None
+    if proxy and not http_proxy:
+        report["plain_http_via"] = "skipped_socks5_proxy"
+        report["plain_http"] = [
+            {
+                "skipped": True,
+                "reason": "plain HTTP probe does not support socks5 proxies; skipped to avoid probing a different IP than the browser",
+            }
+        ]
+    else:
+        bypassed = bool(http_proxy) and any(
+            urllib.request.proxy_bypass(urllib.parse.urlsplit(target).hostname or "")
+            for target in (homepage, thread)
+        )
+        if bypassed:
+            report["plain_http_via"] = "skipped_no_proxy_env"
+            report["plain_http"] = [
+                {
+                    "skipped": True,
+                    "reason": "NO_PROXY / no_proxy matches target host; skipped plain HTTP probe to avoid probing a different IP than the browser",
+                }
+            ]
+        else:
+            report["plain_http_via"] = "proxy" if http_proxy else "direct"
+            report["plain_http"] = [plain_http(homepage, http_proxy), plain_http(thread, http_proxy)]
     report["browser"] = []
     modes = [bool(config["browser"].get("headless", True))]
     if args.headed and False not in modes:
@@ -148,7 +174,7 @@ def main() -> int:
             try:
                 report["browser"].append(browser_visit(config, url, label, args.output, use_session=use_session))
             except Exception as exc:
-                report["browser"].append({"label": label, "error": repr(exc)})
+                report["browser"].append({"label": label, "error": _redact_proxy_credentials(repr(exc))})
             time.sleep(5)
 
     text = json.dumps(report, ensure_ascii=False, indent=2)

@@ -18,6 +18,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -98,6 +99,19 @@ def load_config(path: Path) -> dict[str, Any]:
             raise ConfigError("retry_interval_seconds must be at least 30")
     except (KeyError, ValueError, TypeError) as exc:
         raise ConfigError(f"Invalid schedule setting: {exc}") from exc
+    engine = browser_engine(data)
+    if engine == "cloakbrowser":
+        browser_cfg = data["browser"]
+        human_preset = str(browser_cfg.get("human_preset", "")).strip().lower()
+        if human_preset and human_preset not in CLOAKBROWSER_HUMAN_PRESETS:
+            raise ConfigError(
+                f"[browser] human_preset must be one of: {', '.join(sorted(CLOAKBROWSER_HUMAN_PRESETS))}"
+            )
+        release_channel = str(browser_cfg.get("cloakbrowser_release_channel", "")).strip().lower()
+        if release_channel and release_channel not in CLOAKBROWSER_RELEASE_CHANNELS:
+            raise ConfigError(
+                f"[browser] cloakbrowser_release_channel must be one of: {', '.join(sorted(CLOAKBROWSER_RELEASE_CHANNELS))}"
+            )
     data.setdefault("cleanup", {})
     return data
 
@@ -251,9 +265,10 @@ def _wait_for_challenge(page: Any, config: dict[str, Any], where: str, *, header
     except Exception:
         pass
 
-    # Click the Turnstile checkbox if it appears — some challenge modes render
-    # an interactive widget that auto-solves only after the user "focuses" it.
-    _try_click_turnstile(page)
+    # Click the Turnstile checkbox at most once per challenge — some challenge
+    # modes render an interactive widget that auto-solves after one focus/click.
+    humanized = _is_cloakbrowser_humanized(config)
+    clicked_turnstile = _try_click_turnstile(page, humanized=humanized)
     try:
         while time.monotonic() < deadline:
             try:
@@ -285,7 +300,8 @@ def _wait_for_challenge(page: Any, config: dict[str, Any], where: str, *, header
             if turnstile_solved.is_set() and not _challenged(page):
                 LOG.info("Cloudflare challenge resolved (network callback detected)")
                 return True
-            _try_click_turnstile(page)
+            if not clicked_turnstile:
+                clicked_turnstile = _try_click_turnstile(page, humanized=humanized)
             remaining = deadline - time.monotonic()
             if remaining > 0:
                 time.sleep(min(poll, remaining))
@@ -329,13 +345,23 @@ def _simulate_mouse_movement(page: Any, target_x: float, target_y: float) -> Non
         pass
 
 
-def _try_click_turnstile(page: Any) -> None:
-    """Best-effort click on a visible Turnstile checkbox/iframe.
+def _is_cloakbrowser_humanized(config: dict[str, Any]) -> bool:
+    """True when CloakBrowser's built-in humanize behavioral layer is active."""
+    try:
+        if browser_engine(config) != "cloakbrowser":
+            return False
+    except ConfigError:
+        return False
+    return bool((config.get("browser") or {}).get("humanize", True))
 
-    Cloudflare embeds the widget in an iframe whose ``src`` contains
-    ``challenges.cloudflare.com``.  Before clicking, simulate realistic mouse
-    movement to pass behavioural analysis.  The function tries multiple
-    selectors inside and outside the iframe.
+
+def _try_click_turnstile(page: Any, *, humanized: bool = False) -> bool:
+    """Best-effort single click on a visible Turnstile checkbox/iframe.
+
+    Returns True once one target has been clicked so the caller does not
+    repeatedly click multiple overlapping widgets or re-click on every poll.
+    When CloakBrowser's built-in ``humanize`` layer is active, let it drive a
+    single smooth Bezier trajectory instead of stacking our waypoint simulation.
     """
     def _humanised_click(locator: Any) -> bool:
         """Move to the element then click with a short random delay."""
@@ -345,39 +371,43 @@ def _try_click_turnstile(page: Any) -> None:
                 return False
             cx = box["x"] + box["width"] / 2 + random.uniform(-3, 3)
             cy = box["y"] + box["height"] / 2 + random.uniform(-3, 3)
-            _simulate_mouse_movement(page, cx, cy)
-            time.sleep(random.uniform(0.05, 0.2))
+            if not humanized:
+                _simulate_mouse_movement(page, cx, cy)
+                time.sleep(random.uniform(0.05, 0.2))
             page.mouse.click(cx, cy)
             return True
         except Exception:
             return False
 
-    # Try inside the Turnstile iframe.
+    # Prefer an explicit checkbox inside the Turnstile iframe, then the iframe
+    # itself, then an outer widget container — stopping after one click.
     try:
         iframe_locator = page.locator("iframe[src*='challenges.cloudflare.com']")
         if iframe_locator.count():
-            # Click the iframe element itself (the checkbox is often the
-            # whole iframe area in managed mode).
-            if not _humanised_click(iframe_locator.first):
-                iframe_locator.first.click(timeout=2000, force=True)
-            # Also try reaching inside the frame for an explicit checkbox.
             try:
                 frame = page.frame_locator("iframe[src*='challenges.cloudflare.com']")
                 checkbox = frame.locator("input[type='checkbox'], .mark, #challenge-stage, .ctp-checkbox-label")
                 if checkbox.count():
                     checkbox.first.click(timeout=2000, force=True)
+                    return True
             except Exception:
                 pass
+            if _humanised_click(iframe_locator.first):
+                return True
+            iframe_locator.first.click(timeout=2000, force=True)
+            return True
     except Exception:
         pass
-    # Some pages render the Turnstile widget outside an iframe as a div.
     try:
         widget = page.locator("#turnstile-wrapper, .cf-turnstile, [data-sitekey]")
         if widget.count() and widget.first.is_visible():
-            if not _humanised_click(widget.first):
-                widget.first.click(timeout=2000, force=True)
+            if _humanised_click(widget.first):
+                return True
+            widget.first.click(timeout=2000, force=True)
+            return True
     except Exception:
         pass
+    return False
 
 
 def _goto(page: Any, url: str, config: dict[str, Any]) -> Any:
@@ -1173,10 +1203,21 @@ _page_session_generation: dict[int, int] = {}
 
 def _write_private_json(path: Path, temporary: Path, data: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as output:
-        output.write(data)
-    temporary.chmod(0o600)
-    temporary.replace(path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{temporary.name}.", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        tmp_path.chmod(0o600)
+        tmp_path.replace(path)
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _save_session(page: Any, config: dict[str, Any]) -> None:
@@ -1449,8 +1490,63 @@ def _new_context(browser: Any, config: dict[str, Any], *, use_session: bool = Tr
         try:
             return browser.new_context(storage_state=storage_state, **options)
         except Exception as exc:
-            LOG.warning("Could not load configured storage_state; attempting homepage login: %s", exc)
+            LOG.warning("Could not load configured storage_state; attempting homepage login: %s", _redact_proxy_credentials(str(exc)))
     return browser.new_context(**options)
+
+
+BROWSER_ENGINES = frozenset({"chrome", "cloakbrowser"})
+CLOAKBROWSER_HUMAN_PRESETS = frozenset({"default", "careful"})
+CLOAKBROWSER_RELEASE_CHANNELS = frozenset({"stable", "preview"})
+
+
+def browser_engine(config: dict[str, Any]) -> str:
+    """Return configured browser engine ('chrome' or 'cloakbrowser')."""
+    engine = str((config.get("browser") or {}).get("engine", "chrome")).strip().lower() or "chrome"
+    if engine not in BROWSER_ENGINES:
+        raise ConfigError(f"[browser] engine must be one of: {', '.join(sorted(BROWSER_ENGINES))}")
+    return engine
+
+
+def _redact_proxy_credentials(text: str) -> str:
+    """Mask userinfo inside http(s)/socks5 proxy URLs before logging or alerting."""
+    return re.sub(r"((?:https?|socks5h?)://)([^/@\s]+)@", r"\1***@", str(text))
+
+
+def parse_proxy_url(
+    server: str,
+    username: str = "",
+    password: str = "",
+    *,
+    allow_socks5_auth: bool = False,
+) -> dict[str, str]:
+    """Parse a proxy URL and optional explicit credentials into Playwright's proxy dict."""
+    raw = str(server).strip()
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme not in {"http", "https", "socks5"} or not parsed.hostname:
+        raise ConfigError("[browser] proxy must start with http://, https:// or socks5://")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ConfigError(f"[browser] proxy has an invalid port: {exc}") from exc
+    hostname = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    hostport = f"{hostname}:{port}" if port is not None else hostname
+    clean_server = urllib.parse.urlunsplit((parsed.scheme, hostport, parsed.path, parsed.query, ""))
+
+    effective_user = str(username).strip()
+    if effective_user:
+        effective_pass = str(password)
+    elif parsed.username is not None:
+        effective_user = urllib.parse.unquote(parsed.username)
+        effective_pass = urllib.parse.unquote(parsed.password or "")
+    else:
+        effective_user = ""
+        effective_pass = ""
+
+    if effective_user:
+        if parsed.scheme == "socks5" and not allow_socks5_auth:
+            raise ConfigError("Chrome cannot authenticate to a socks5 proxy; use an unauthenticated tunnel or an http proxy")
+        return {"server": clean_server, "username": effective_user, "password": effective_pass}
+    return {"server": clean_server}
 
 
 def browser_proxy(config: dict[str, Any]) -> dict[str, str] | None:
@@ -1462,16 +1558,74 @@ def browser_proxy(config: dict[str, Any]) -> dict[str, str] | None:
     server = str(config["browser"].get("proxy", "")).strip()
     if not server:
         return None
-    if urllib.parse.urlparse(server).scheme not in {"http", "https", "socks5"}:
-        raise ConfigError("[browser] proxy must start with http://, https:// or socks5://")
-    proxy = {"server": server}
     username = str(config["browser"].get("proxy_username", "")).strip()
-    if username:
-        if server.startswith("socks5://"):
-            raise ConfigError("Chrome cannot authenticate to a socks5 proxy; use an unauthenticated tunnel or an http proxy")
-        proxy["username"] = username
-        proxy["password"] = str(config["browser"].get("proxy_password", ""))
-    return proxy
+    password = str(config["browser"].get("proxy_password", ""))
+    return parse_proxy_url(
+        server,
+        username,
+        password,
+        allow_socks5_auth=(browser_engine(config) == "cloakbrowser"),
+    )
+
+
+def _cloakbrowser_launch_kwargs(config: dict[str, Any]) -> dict[str, Any]:
+    """Build keyword arguments for CloakBrowser launch functions."""
+    browser_cfg = config.get("browser") or {}
+    if str(browser_cfg.get("executable_path", "")).strip():
+        LOG.warning(
+            "Ignoring [browser] executable_path when engine = 'cloakbrowser'; "
+            "set CLOAKBROWSER_BINARY_PATH to override the CloakBrowser binary"
+        )
+    geoip = bool(browser_cfg.get("geoip", False))
+    explicit_locale = str(browser_cfg.get("locale", "")).strip()
+    explicit_timezone = str(browser_cfg.get("timezone", "")).strip()
+    default_tz = str((config.get("schedule") or {}).get("timezone", "Asia/Taipei"))
+    locale = explicit_locale or (None if geoip else "zh-TW")
+    timezone = explicit_timezone or (None if geoip else default_tz)
+
+    human_preset = str(browser_cfg.get("human_preset", "default")).strip().lower() or "default"
+    if human_preset not in CLOAKBROWSER_HUMAN_PRESETS:
+        raise ConfigError(
+            f"[browser] human_preset must be one of: {', '.join(sorted(CLOAKBROWSER_HUMAN_PRESETS))}"
+        )
+
+    release_channel = str(browser_cfg.get("cloakbrowser_release_channel", "")).strip().lower()
+    if release_channel and release_channel not in CLOAKBROWSER_RELEASE_CHANNELS:
+        raise ConfigError(
+            f"[browser] cloakbrowser_release_channel must be one of: {', '.join(sorted(CLOAKBROWSER_RELEASE_CHANNELS))}"
+        )
+
+    kwargs: dict[str, Any] = {
+        "headless": bool(browser_cfg.get("headless", True)),
+        "geoip": geoip,
+        "locale": locale,
+        "timezone": timezone,
+        "humanize": bool(browser_cfg.get("humanize", True)),
+        "human_preset": human_preset,
+    }
+    proxy = browser_proxy(config)
+    if proxy is not None:
+        kwargs["proxy"] = proxy
+    license_key = str(browser_cfg.get("cloakbrowser_license_key", "")).strip()
+    if license_key:
+        kwargs["license_key"] = license_key
+    browser_version = str(browser_cfg.get("cloakbrowser_version", "")).strip()
+    if browser_version:
+        kwargs["browser_version"] = browser_version
+    if release_channel:
+        kwargs["release_channel"] = release_channel
+    return kwargs
+
+
+def _new_cloakbrowser_context(browser: Any, config: dict[str, Any], *, use_session: bool = True):
+    """Create a CloakBrowser context without CDP locale/timezone/viewport overrides."""
+    storage_state = str(config["browser"].get("storage_state", "")).strip()
+    if use_session and storage_state and Path(storage_state).exists():
+        try:
+            return browser.new_context(storage_state=storage_state)
+        except Exception as exc:
+            LOG.warning("Could not load configured storage_state; attempting homepage login: %s", _redact_proxy_credentials(str(exc)))
+    return browser.new_context()
 
 
 def _prepare_profile(profile: str) -> None:
@@ -1771,12 +1925,72 @@ def chrome_executable(config: dict[str, Any]) -> str:
     raise CannotConfirm("Could not find Google Chrome; set [browser] executable_path")
 
 
+def _cloakbrowser_manual_login_launch(config: dict[str, Any]) -> tuple[list[str], dict[str, str] | None]:
+    """Build command line and env for a plain CloakBrowser window on the service's profile."""
+    try:
+        import cloakbrowser
+    except ImportError as exc:
+        raise CannotConfirm("The cloakbrowser Python package is required; run pip install -r requirements.txt") from exc
+
+    profile = profile_dir(config)
+    build_kwargs = _cloakbrowser_launch_kwargs(config)
+    build_kwargs["headless"] = False
+    build_kwargs.pop("humanize", None)
+    build_kwargs.pop("human_preset", None)
+
+    try:
+        from cloakbrowser.config import persistent_seed_args
+    except ImportError:
+        persistent_seed_args = None
+    if persistent_seed_args is not None:
+        seed_args = persistent_seed_args(profile, True, None)
+        if seed_args is not None:
+            build_kwargs["args"] = seed_args
+
+    build_launch_options = getattr(cloakbrowser, "build_launch_options", None)
+    if build_launch_options is None:
+        raise CannotConfirm(
+            "CloakBrowser >= 0.7.3 is required for --manual-login; run pip install -U 'cloakbrowser>=0.7.3'"
+        )
+
+    license_exc_type = getattr(cloakbrowser, "CloakBrowserLicenseError", None)
+    try:
+        opts = build_launch_options(**build_kwargs)
+    except Exception as exc:
+        if license_exc_type is not None and isinstance(exc, license_exc_type):
+            raise CannotConfirm(f"CloakBrowser license error: {_redact_proxy_credentials(str(exc))}") from exc
+        raise
+
+    raw_args = list(opts.get("args") or [])
+    command = [
+        opts["executable_path"],
+        *raw_args,
+        f"--user-data-dir={profile}",
+        "--password-store=basic",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    proxy = opts.get("proxy")
+    if isinstance(proxy, dict) and proxy.get("server") and not any(
+        arg == "--proxy-server" or arg.startswith("--proxy-server=") for arg in raw_args
+    ):
+        command.append(f"--proxy-server={proxy['server']}")
+        if proxy.get("bypass") and not any(
+            arg == "--proxy-bypass-list" or arg.startswith("--proxy-bypass-list=") for arg in raw_args
+        ):
+            command.append(f"--proxy-bypass-list={proxy['bypass']}")
+    command.append(str(config["thread"]["url"]))
+    return command, opts.get("env")
+
+
 def manual_login_command(config: dict[str, Any]) -> list[str]:
     """Command line for a plain Chrome window on the service's profile.
 
     --password-store=basic matches how Playwright launches Chrome; without it
     a desktop keyring encrypts the cookies and the service cannot read them.
     """
+    if browser_engine(config) == "cloakbrowser":
+        return _cloakbrowser_manual_login_launch(config)[0]
     command = [
         chrome_executable(config),
         f"--user-data-dir={profile_dir(config)}",
@@ -1802,14 +2016,51 @@ def manual_login(config: dict[str, Any]) -> None:
     profile = profile_dir(config)
     if not profile:
         raise ConfigError("--manual-login requires [browser] user_data_dir")
+    engine = browser_engine(config)
     with bump_lock(config):
         _prepare_profile(profile)
-        print(
-            "已開啟一般的 Chrome 視窗（使用服務的設定檔）。請在視窗中完成人機驗證並登入巴哈姆特，"
-            "確認能看到文章後關閉整個 Chrome 視窗。",
-            flush=True,
-        )
-        subprocess.run(manual_login_command(config), check=False)
+        if engine == "cloakbrowser":
+            command, env = _cloakbrowser_manual_login_launch(config)
+            print(
+                "已開啟 CloakBrowser 視窗（使用服務的設定檔）。請在視窗中完成人機驗證並登入巴哈姆特，"
+                "確認能看到文章後關閉整個瀏覽器視窗。",
+                flush=True,
+            )
+            proc = subprocess.run(command, env=env, check=False)
+            license_err = None
+            try:
+                from cloakbrowser.license import LICENSE_STATUS_FILE_ENV, license_error_for_code, read_denial_file
+            except ImportError:
+                license_error_for_code = None
+                read_denial_file = None
+                LICENSE_STATUS_FILE_ENV = "CLOAKBROWSER_LICENSE_STATUS_FILE"
+            if license_error_for_code is not None:
+                license_err = license_error_for_code(proc.returncode)
+                if license_err is None and env and read_denial_file is not None:
+                    denial_path = env.get(LICENSE_STATUS_FILE_ENV)
+                    if denial_path:
+                        denial_code = read_denial_file(denial_path)
+                        if denial_code is not None:
+                            license_err = license_error_for_code(denial_code)
+            if license_err is not None:
+                raise CannotConfirm(
+                    f"CloakBrowser license error: {_redact_proxy_credentials(str(license_err))}"
+                ) from license_err
+            if proc.returncode != 0:
+                raise CannotConfirm(
+                    f"CloakBrowser exited with status {proc.returncode}; manual login did not complete"
+                )
+        else:
+            print(
+                "已開啟一般的 Chrome 視窗（使用服務的設定檔）。請在視窗中完成人機驗證並登入巴哈姆特，"
+                "確認能看到文章後關閉整個 Chrome 視窗。",
+                flush=True,
+            )
+            proc = subprocess.run(manual_login_command(config), check=False)
+            if proc.returncode != 0:
+                raise CannotConfirm(
+                    f"Chrome exited with status {proc.returncode}; manual login did not complete"
+                )
         with chrome_page(config) as page:
             verify_profile_session(page, config)
         _write_login_pause(config, None)
@@ -1817,8 +2068,77 @@ def manual_login(config: dict[str, Any]) -> None:
 
 
 @contextmanager
+def _cloakbrowser_page(config: dict[str, Any], *, use_session: bool = True):
+    """Launch CloakBrowser, yield one page, and always close the browser/context."""
+    try:
+        import cloakbrowser
+    except ImportError as exc:
+        raise CannotConfirm("The cloakbrowser Python package is required; run pip install -r requirements.txt") from exc
+
+    kwargs = _cloakbrowser_launch_kwargs(config)
+    profile = profile_dir(config) if use_session else ""
+    handle = None
+    context = None
+    failed = False
+    license_exc_type = getattr(cloakbrowser, "CloakBrowserLicenseError", None)
+    try:
+        if profile:
+            _prepare_profile(profile)
+            if kwargs["headless"]:
+                LOG.warning("user_data_dir works best with headless = false (run under xvfb-run on a server)")
+            handle = cloakbrowser.launch_persistent_context(user_data_dir=profile, **kwargs)
+            page = handle.pages[0] if handle.pages else handle.new_page()
+        else:
+            handle = cloakbrowser.launch(**kwargs)
+            context = _new_cloakbrowser_context(handle, config, use_session=use_session)
+            page = context.new_page()
+        with _SESSION_LOCK:
+            _page_session_generation[id(page)] = _session_generation
+        try:
+            yield page
+        finally:
+            with _SESSION_LOCK:
+                _page_session_generation.pop(id(page), None)
+    except BaseException as exc:
+        failed = True
+        safe_msg = _redact_proxy_credentials(str(exc))
+        if license_exc_type is not None and isinstance(exc, license_exc_type):
+            if safe_msg != str(exc):
+                raise CannotConfirm(f"CloakBrowser license error: {safe_msg}") from None
+            raise CannotConfirm(f"CloakBrowser license error: {safe_msg}") from exc
+        if "Executable doesn't exist" in str(exc) or "Failed to launch" in str(exc):
+            if safe_msg != str(exc):
+                raise CannotConfirm(f"Could not launch CloakBrowser: {safe_msg}") from None
+            raise CannotConfirm(f"Could not launch CloakBrowser: {safe_msg}") from exc
+        if safe_msg != str(exc):
+            raise CannotConfirm(f"CloakBrowser failed: {safe_msg}") from None
+        raise
+    finally:
+        if context is not None:
+            try:
+                context.close()
+            except Exception as close_exc:
+                LOG.warning("Could not close CloakBrowser context: %s", _redact_proxy_credentials(str(close_exc)))
+        if handle is not None:
+            try:
+                handle.close()
+            except Exception as close_exc:
+                safe_close = _redact_proxy_credentials(str(close_exc))
+                if failed:
+                    LOG.warning("Could not close CloakBrowser handle: %s", safe_close)
+                else:
+                    if safe_close != str(close_exc):
+                        raise CannotConfirm(f"Could not close CloakBrowser: {safe_close}") from None
+                    raise
+
+
+@contextmanager
 def chrome_page(config: dict[str, Any], *, use_session: bool = True):
-    """Launch the system Chrome, yield one page, and always close the browser."""
+    """Launch the system Chrome (or CloakBrowser), yield one page, and always close the browser."""
+    if browser_engine(config) == "cloakbrowser":
+        with _cloakbrowser_page(config, use_session=use_session) as page:
+            yield page
+        return
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
@@ -1868,10 +2188,179 @@ def chrome_page(config: dict[str, Any], *, use_session: bool = True):
                 raise CannotConfirm(
                     "Could not launch system Google Chrome; install google-chrome-stable or set [browser] executable_path"
                 ) from exc
+            safe_msg = _redact_proxy_credentials(str(exc))
+            if safe_msg != str(exc):
+                raise CannotConfirm(f"Browser failed: {safe_msg}") from None
             raise
         finally:
             if browser is not None:
                 browser.close()
+
+
+def _human_scroll_to_locator(locator: Any) -> None:
+    """Best-effort scroll an element into view with a short natural pause."""
+    try:
+        locator.scroll_into_view_if_needed(timeout=5000)
+        time.sleep(random.uniform(0.25, 0.75))
+    except Exception:
+        pass
+
+
+def _normalize_editor_text(text: str) -> str:
+    """Normalize browser line endings while preserving spaces and line breaks."""
+    return "\n".join(line.rstrip() for line in str(text).replace("\r\n", "\n").replace("\r", "\n").split("\n")).strip()
+
+
+def _fill_iframe_editor_humanized(page: Any, editor_selector: str, body: str, *, humanized: bool) -> bool:
+    """Type into Bahamut's iframe editor like a user; return True when content matches."""
+    try:
+        frame = page.frame_locator(editor_selector)
+        # Prefer .editstyle explicitly; ".editstyle, body" with .first picks
+        # <body> first in document order when .editstyle is nested inside body.
+        edit_candidate = frame.locator(".editstyle")
+        if edit_candidate.count():
+            edit_box = edit_candidate.first
+        else:
+            edit_box = frame.locator("body").first
+        edit_box.click(timeout=5000)
+        focused = page.evaluate(
+            """
+            (editorSelector) => {
+              const iframe = document.querySelector(editorSelector);
+              const doc = iframe && iframe.contentDocument;
+              if (!doc) return false;
+              const edit = doc.getElementsByClassName('editstyle')[0] || doc.body;
+              const active = doc.activeElement;
+              return !!(edit && active && (active === edit || edit.contains(active)));
+            }
+            """,
+            editor_selector,
+        )
+        if not focused:
+            return False
+        page.keyboard.press("Control+a")
+        page.keyboard.press("Backspace")
+        lines = body.split("\n")
+        for index, line in enumerate(lines):
+            if index:
+                page.keyboard.press("Enter")
+            if line:
+                if humanized:
+                    page.keyboard.type(line)
+                else:
+                    page.keyboard.type(line, delay=random.randint(30, 75))
+        rendered = page.evaluate(
+            """
+            (editorSelector) => {
+              const iframe = document.querySelector(editorSelector);
+              const doc = iframe && iframe.contentDocument;
+              const edit = doc && (doc.getElementsByClassName('editstyle')[0] || doc.body);
+              return edit ? (edit.innerText || edit.textContent || '') : '';
+            }
+            """,
+            editor_selector,
+        )
+        return _normalize_editor_text(rendered) == _normalize_editor_text(body)
+    except Exception as exc:
+        LOG.debug("Humanized iframe typing unavailable; falling back to DOM fill: %s", exc)
+        return False
+
+
+def _reply_form_submit_button(page: Any, submit_selector: str):
+    """Find a visible submit button scoped to Bahamut's reply form (never an unrelated form)."""
+    form = page.locator("form[name='frm']")
+    if form.count():
+        scoped = _first_visible(form.first, submit_selector)
+        if scoped is not None:
+            return scoped
+    # Outside form[name='frm'], only trust explicit quick-post selectors (not generic button[type='submit']).
+    specific = ", ".join(
+        part.strip() for part in submit_selector.split(",")
+        if part.strip() and part.strip() != "button[type='submit']"
+    )
+    if specific:
+        return _first_visible(page, specific)
+    return None
+
+
+def _submit_reply(
+    page: Any,
+    config: dict[str, Any],
+    editor: Any,
+    submit: Any,
+    editor_selector: str,
+    body: str,
+) -> None:
+    """Scroll to the reply editor, type naturally, and submit once (never double-submit)."""
+    humanized = _is_cloakbrowser_humanized(config)
+    _human_scroll_to_locator(editor)
+    editor_tag = editor.evaluate("element => element.tagName")
+    _pace(config)
+    if editor_tag == "IFRAME":
+        if not _fill_iframe_editor_humanized(page, editor_selector, body, humanized=humanized):
+            page.evaluate(
+                """
+                ({editorSelector, value}) => {
+                  const iframe = document.querySelector(editorSelector);
+                  const doc = iframe && iframe.contentDocument;
+                  const edit = doc && (doc.getElementsByClassName('editstyle')[0] || doc.body);
+                  if (!edit) throw new Error('Bahamut iframe editor is not ready');
+                  edit.replaceChildren();
+                  value.split('\\n').forEach((line, index) => {
+                    if (index) edit.appendChild(doc.createElement('br'));
+                    edit.appendChild(doc.createTextNode(line));
+                  });
+                  edit.dispatchEvent(new Event('input', {bubbles: true}));
+                  edit.dispatchEvent(new Event('change', {bubbles: true}));
+                }
+                """,
+                {"editorSelector": editor_selector, "value": body},
+            )
+        submit_selector = str(
+            config["selectors"].get("post_submit", "[data-action='quick-post'], #quick-post, button[type='submit']")
+        )
+        scoped_submit = _reply_form_submit_button(page, submit_selector)
+        if scoped_submit is not None:
+            _human_scroll_to_locator(scoped_submit)
+            time.sleep(random.uniform(0.2, 0.5))
+            # Never fall back to form.submit() after attempting click(): Playwright
+            # can dispatch the click and then raise while waiting for navigation,
+            # which would submit the same bump twice. Let verification decide.
+            try:
+                scoped_submit.click()
+            except Exception as exc:
+                LOG.warning("Reply submit click ended with error; verifying from an independent page: %s", exc)
+            return
+        # Scoped quick-post button not present: verify Bahamut's reply form exists
+        # before submitting via the legacy form.submit() path.
+        page.evaluate(
+            """
+            (editorSelector) => {
+              const iframe = document.querySelector(editorSelector);
+              const doc = iframe && iframe.contentDocument;
+              const edit = doc && (doc.getElementsByClassName('editstyle')[0] || doc.body);
+              const form = document.forms.frm;
+              const target = form && form.elements.rtecontent;
+              if (!edit || !form || !target) throw new Error('Bahamut editor form is not ready');
+              target.value = typeof Bahacode === 'function' ? new Bahacode(edit).convert() : edit.innerHTML;
+              if (window.bahaRte) window.bahaRte.onpost = 1;
+              form.submit();
+            }
+            """,
+            editor_selector,
+        )
+    else:
+        if not submit:
+            raise CannotConfirm("Reply submit control layout is not recognized")
+        try:
+            editor.click()
+            time.sleep(random.uniform(0.15, 0.4))
+        except Exception:
+            pass
+        editor.fill(body)
+        _human_scroll_to_locator(submit)
+        time.sleep(random.uniform(0.2, 0.5))
+        submit.click()
 
 
 def inspect_and_maybe_bump(page: Any, config: dict[str, Any], now: datetime) -> str:
@@ -1924,50 +2413,7 @@ def inspect_and_maybe_bump(page: Any, config: dict[str, Any], now: datetime) -> 
     submit = _first_visible(page, submit_selector)
     if not editor:
         raise CannotConfirm("Reply editor layout is not recognized")
-    editor_tag = editor.evaluate("element => element.tagName")
-    _pace(config)
-    if editor_tag == "IFRAME":
-        page.evaluate(
-            """
-            ({editorSelector, value}) => {
-              const iframe = document.querySelector(editorSelector);
-              const doc = iframe && iframe.contentDocument;
-              const edit = doc && (doc.getElementsByClassName('editstyle')[0] || doc.body);
-              if (!edit) throw new Error('Bahamut iframe editor is not ready');
-              edit.replaceChildren();
-              value.split('\\n').forEach((line, index) => {
-                if (index) edit.appendChild(doc.createElement('br'));
-                edit.appendChild(doc.createTextNode(line));
-              });
-              edit.dispatchEvent(new Event('input', {bubbles: true}));
-              edit.dispatchEvent(new Event('change', {bubbles: true}));
-            }
-            """,
-            {"editorSelector": editor_selector, "value": body},
-        )
-        # The quick-reply controls are injected only after authentication. When
-        # their markup changes, submit the same form used by Bahamut's quickPost.
-        page.evaluate(
-            """
-            (editorSelector) => {
-              const iframe = document.querySelector(editorSelector);
-              const doc = iframe && iframe.contentDocument;
-              const edit = doc && (doc.getElementsByClassName('editstyle')[0] || doc.body);
-              const form = document.forms.frm;
-              const target = form && form.elements.rtecontent;
-              if (!edit || !form || !target) throw new Error('Bahamut editor form is not ready');
-              target.value = typeof Bahacode === 'function' ? new Bahacode(edit).convert() : edit.innerHTML;
-              if (window.bahaRte) window.bahaRte.onpost = 1;
-              form.submit();
-            }
-            """,
-            editor_selector,
-        )
-    else:
-        if not submit:
-            raise CannotConfirm("Reply submit control layout is not recognized")
-        editor.fill(body)
-        submit.click()
+    _submit_reply(page, config, editor, submit, editor_selector, body)
     try:
         page.wait_for_load_state("domcontentloaded", timeout=int(config["browser"].get("navigation_timeout_ms", 30000)))
     except PlaywrightTimeoutError:
@@ -1985,6 +2431,8 @@ def inspect_and_maybe_bump(page: Any, config: dict[str, Any], now: datetime) -> 
         wait = max(1, int(config["browser"].get("rate_limit_wait_seconds", 60)))
         LOG.warning("Reply submission hit Bahamut's rate limit; waiting %s seconds before verifying", wait)
         time.sleep(wait)
+    else:
+        time.sleep(random.uniform(1.0, 2.5))
     verification_page = page.context.new_page()
     try:
         verified_posts = collect_posts(verification_page, config, state, skip_seen=True)
@@ -2449,14 +2897,14 @@ class TelegramNotifier:
                     test_imported_session(self.config)
                     self._command_reply("Cookie/session 測試成功，巴哈姆特目前仍是登入狀態。")
                 except Exception as exc:
-                    self._command_reply(f"Cookie/session 測試失敗：{exc}")
+                    self._command_reply(f"Cookie/session 測試失敗：{_redact_proxy_credentials(str(exc))}")
             elif name == "/test_login":
                 self._command_reply("收到，正在測試自動登入，大約需要一分鐘，完成後會回覆結果。")
                 try:
                     test_automatic_login(self.config)
                     self._command_reply("自動登入測試成功，已從巴哈姆特首頁登入。")
                 except Exception as exc:
-                    self._command_reply(f"自動登入測試失敗：{exc}")
+                    self._command_reply(f"自動登入測試失敗：{_redact_proxy_credentials(str(exc))}")
             elif name in {"/set_message", "/set_bump_message"}:
                 try:
                     self._set_message(arg_text)
@@ -2575,13 +3023,14 @@ def run_loop(config: dict[str, Any]) -> None:
         except Exception as exc:
             consecutive_failures += 1
             delay = _retry_delay_seconds(config, consecutive_failures)
-            LOG.warning("Unable to safely confirm today's status: %s; retrying in %s seconds", exc, int(delay))
+            safe_reason = _redact_proxy_credentials(str(exc))
+            LOG.warning("Unable to safely confirm today's status: %s; retrying in %s seconds", safe_reason, int(delay))
             kind = notification_kind(exc)
             hint = ""
             if isinstance(exc, AntiBotChallenge) and profile_dir(config):
                 hint = "\n處理方式：在服務主機執行 --manual-login，於一般 Chrome 視窗親自通過驗證後關閉視窗"
-            if failures.should_send(kind, str(exc), now.date().isoformat()):
-                notifier.send(kind, f"巴哈姆特自動頂文發生問題\n文章：{config['thread']['url']}\n類型：{kind}\n原因：{exc}{hint}\n（同樣的問題今天不再重複通知，服務仍會重試，下次約 {int(delay)} 秒後）")
+            if failures.should_send(kind, safe_reason, now.date().isoformat()):
+                notifier.send(kind, f"巴哈姆特自動頂文發生問題\n文章：{config['thread']['url']}\n類型：{kind}\n原因：{safe_reason}{hint}\n（同樣的問題今天不再重複通知，服務仍會重試，下次約 {int(delay)} 秒後）")
             sleep_with_telegram(int(delay), notifier)
 
 
@@ -2623,9 +3072,10 @@ def main() -> int:
             run_loop(config)
         return 0
     except (ConfigError, CannotConfirm) as exc:
-        LOG.error("%s", exc)
+        safe_reason = _redact_proxy_credentials(str(exc))
+        LOG.error("%s", safe_reason)
         if notifier is not None:
-            notifier.send(notification_kind(exc), f"巴哈姆特自動頂文發生問題\n原因：{exc}")
+            notifier.send(notification_kind(exc), f"巴哈姆特自動頂文發生問題\n原因：{safe_reason}")
         return 2
     except Exception:
         LOG.exception("Unexpected failure; no bump was attempted unless submission was already verified")

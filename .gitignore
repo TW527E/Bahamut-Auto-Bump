@@ -12,3 +12,5 @@ bahamut-session.json
 .zcodeignore
 diagnostics/
 chrome-profile/
+cloakbrowser-profile/
+.cloakbrowser/
