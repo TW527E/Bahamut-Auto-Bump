@@ -1376,22 +1376,36 @@ def login_from_homepage(page: Any, config: dict[str, Any]) -> None:
         with _suppress_page_screenshots(page):
             user_field = frame.locator(username_selector).first
             pass_field = frame.locator(password_selector).first
+            submit_btn = frame.locator(submit_selector).first
             user_field.wait_for(state="visible", timeout=timeout)
             pass_field.wait_for(state="visible", timeout=timeout)
+            submit_btn.wait_for(state="visible", timeout=timeout)
             user_field.fill(username)
             pass_field.fill(password)
             totp_field = frame.locator(totp_selector).first
             if totp_secret and totp_field.count() and totp_field.is_visible():
                 totp_field.fill(_totp_code(totp_secret))
-            frame.locator(submit_selector).first.click()
     except Exception as exc:
         # Drop Playwright's raw exception cause: fill() call logs can include
         # the typed password or live TOTP code.
         raise CannotConfirm(
-            f"Homepage login form layout is not recognized or could not be submitted ({type(exc).__name__})"
+            f"Homepage login form layout is not recognized or could not be filled ({type(exc).__name__})"
         ) from None
 
-    page.wait_for_timeout(1000)
+    try:
+        with _suppress_page_screenshots(page):
+            submit_btn.click()
+    except Exception as exc:
+        # Bahamut's login iframe often closes/detaches or reloads the parent
+        # page immediately upon login (or TOTP auto-submits), causing Playwright
+        # (especially with CloakBrowser humanize) to raise Error even though the
+        # login succeeded. Proceed to verify authentication instead of failing.
+        LOG.info(
+            "Login submit click ended with %s (iframe likely closed after submit); verifying authentication",
+            type(exc).__name__,
+        )
+
+    page.wait_for_timeout(1500)
     try:
         _authenticated_thread_page(page, config)
     except (RateLimited, AntiBotChallenge):

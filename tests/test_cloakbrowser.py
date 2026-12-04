@@ -1120,6 +1120,109 @@ class AntiBotBehaviorAndDeployTests(unittest.TestCase):
             )
             self.assertNotEqual(bad_chk.returncode, 0)
 
+    def test_login_from_homepage_verifies_auth_when_submit_click_detaches_iframe(self):
+        filled = []
+        clicked = []
+
+        class _Field:
+            def __init__(self, name, *, visible=True, raise_on_fill=False, raise_on_click=False):
+                self.name = name
+                self._visible = visible
+                self._raise_on_fill = raise_on_fill
+                self._raise_on_click = raise_on_click
+                self.first = self
+
+            def wait_for(self, state=None, timeout=None):
+                return None
+
+            def count(self):
+                return 1 if self._visible else 0
+
+            def is_visible(self):
+                return self._visible
+
+            def fill(self, value):
+                if self._raise_on_fill:
+                    raise RuntimeError(f"failed typing secret {value}")
+                filled.append((self.name, value))
+
+            def click(self, **kw):
+                clicked.append(self.name)
+                if self._raise_on_click:
+                    raise RuntimeError("Frame was detached")
+
+        def _make_frame(*, raise_on_fill=False, raise_on_submit=True):
+            class _Frame:
+                def locator(self, selector):
+                    if "userid" in selector:
+                        return _Field("user", raise_on_fill=raise_on_fill)
+                    if "password" in selector:
+                        return _Field("pass")
+                    if "submit" in selector or "btn-login" in selector:
+                        return _Field("submit", raise_on_click=raise_on_submit)
+                    return _Field("totp", visible=True)
+
+            return _Frame()
+
+        class _Page:
+            def __init__(self):
+                self.waits = []
+
+            def set_default_timeout(self, timeout):
+                pass
+
+            def locator(self, selector):
+                return _Field("trigger")
+
+            def wait_for_timeout(self, ms):
+                self.waits.append(ms)
+
+        cfg = {
+            "browser": {"homepage_url": "https://www.gamer.com.tw/", "navigation_timeout_ms": 5000},
+            "account": {"username": "alice", "password": "secret-password", "totp_secret": "JBSWY3DPEHPK3PXP"},
+            "selectors": {},
+        }
+
+        # Case 1: submit_btn.click() raises because iframe detached after login -> verifies auth & saves session.
+        page = _Page()
+        with mock.patch.object(mod, "_goto"), \
+             mock.patch.object(mod, "_enter_from_homepage_cover"), \
+             mock.patch.object(mod, "_dismiss_homepage_onboarding"), \
+             mock.patch.object(mod, "_login_frame", return_value=_make_frame(raise_on_submit=True)), \
+             mock.patch.object(mod, "_authenticated_thread_page") as mock_auth, \
+             mock.patch.object(mod, "_save_session") as mock_save:
+            mod.login_from_homepage(page, cfg)
+        self.assertEqual([name for name, _ in filled], ["user", "pass", "totp"])
+        self.assertEqual(clicked, ["trigger", "submit"])
+        self.assertEqual(page.waits, [1500])
+        mock_auth.assert_called_once_with(page, cfg)
+        mock_save.assert_called_once_with(page, cfg)
+
+        # Case 2: submit_btn.click() raises AND auth verification fails -> fails closed without saving session.
+        page2 = _Page()
+        with mock.patch.object(mod, "_goto"), \
+             mock.patch.object(mod, "_enter_from_homepage_cover"), \
+             mock.patch.object(mod, "_dismiss_homepage_onboarding"), \
+             mock.patch.object(mod, "_login_frame", return_value=_make_frame(raise_on_submit=True)), \
+             mock.patch.object(mod, "_authenticated_thread_page", side_effect=mod.CannotConfirm("still logged out")), \
+             mock.patch.object(mod, "_save_session") as mock_save2:
+            with self.assertRaises(mod.CannotConfirm) as ctx:
+                mod.login_from_homepage(page2, cfg)
+        self.assertIn("Automatic homepage login failed: still logged out", str(ctx.exception))
+        mock_save2.assert_not_called()
+
+        # Case 3: fill() fails -> raises CannotConfirm without leaking credentials or raw exception cause.
+        page3 = _Page()
+        with mock.patch.object(mod, "_goto"), \
+             mock.patch.object(mod, "_enter_from_homepage_cover"), \
+             mock.patch.object(mod, "_dismiss_homepage_onboarding"), \
+             mock.patch.object(mod, "_login_frame", return_value=_make_frame(raise_on_fill=True)):
+            with self.assertRaises(mod.CannotConfirm) as ctx3:
+                mod.login_from_homepage(page3, cfg)
+        self.assertIn("could not be filled (RuntimeError)", str(ctx3.exception))
+        self.assertNotIn("secret-password", str(ctx3.exception))
+        self.assertIsNone(ctx3.exception.__cause__)
+
 
 @unittest.skipUnless(importlib.util.find_spec("cloakbrowser") is not None, "cloakbrowser not installed")
 class CloakBrowserContractTests(unittest.TestCase):
