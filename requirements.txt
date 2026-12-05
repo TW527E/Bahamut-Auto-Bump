@@ -1,1 +1,2 @@
-playwright>=1.45,<2
+playwright>=1.53,<1.66
+cloakbrowser[geoip]>=0.7.3

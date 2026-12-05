@@ -18,10 +18,13 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import traceback
 import urllib.parse
 import urllib.request
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time as dt_time, timedelta
@@ -98,6 +101,19 @@ def load_config(path: Path) -> dict[str, Any]:
             raise ConfigError("retry_interval_seconds must be at least 30")
     except (KeyError, ValueError, TypeError) as exc:
         raise ConfigError(f"Invalid schedule setting: {exc}") from exc
+    engine = browser_engine(data)
+    if engine == "cloakbrowser":
+        browser_cfg = data["browser"]
+        human_preset = str(browser_cfg.get("human_preset", "")).strip().lower()
+        if human_preset and human_preset not in CLOAKBROWSER_HUMAN_PRESETS:
+            raise ConfigError(
+                f"[browser] human_preset must be one of: {', '.join(sorted(CLOAKBROWSER_HUMAN_PRESETS))}"
+            )
+        release_channel = str(browser_cfg.get("cloakbrowser_release_channel", "")).strip().lower()
+        if release_channel and release_channel not in CLOAKBROWSER_RELEASE_CHANNELS:
+            raise ConfigError(
+                f"[browser] cloakbrowser_release_channel must be one of: {', '.join(sorted(CLOAKBROWSER_RELEASE_CHANNELS))}"
+            )
     data.setdefault("cleanup", {})
     return data
 
@@ -251,9 +267,10 @@ def _wait_for_challenge(page: Any, config: dict[str, Any], where: str, *, header
     except Exception:
         pass
 
-    # Click the Turnstile checkbox if it appears — some challenge modes render
-    # an interactive widget that auto-solves only after the user "focuses" it.
-    _try_click_turnstile(page)
+    # Click the Turnstile checkbox at most once per challenge — some challenge
+    # modes render an interactive widget that auto-solves after one focus/click.
+    humanized = _is_cloakbrowser_humanized(config)
+    clicked_turnstile = _try_click_turnstile(page, humanized=humanized)
     try:
         while time.monotonic() < deadline:
             try:
@@ -285,7 +302,8 @@ def _wait_for_challenge(page: Any, config: dict[str, Any], where: str, *, header
             if turnstile_solved.is_set() and not _challenged(page):
                 LOG.info("Cloudflare challenge resolved (network callback detected)")
                 return True
-            _try_click_turnstile(page)
+            if not clicked_turnstile:
+                clicked_turnstile = _try_click_turnstile(page, humanized=humanized)
             remaining = deadline - time.monotonic()
             if remaining > 0:
                 time.sleep(min(poll, remaining))
@@ -329,13 +347,23 @@ def _simulate_mouse_movement(page: Any, target_x: float, target_y: float) -> Non
         pass
 
 
-def _try_click_turnstile(page: Any) -> None:
-    """Best-effort click on a visible Turnstile checkbox/iframe.
+def _is_cloakbrowser_humanized(config: dict[str, Any]) -> bool:
+    """True when CloakBrowser's built-in humanize behavioral layer is active."""
+    try:
+        if browser_engine(config) != "cloakbrowser":
+            return False
+    except ConfigError:
+        return False
+    return bool((config.get("browser") or {}).get("humanize", True))
 
-    Cloudflare embeds the widget in an iframe whose ``src`` contains
-    ``challenges.cloudflare.com``.  Before clicking, simulate realistic mouse
-    movement to pass behavioural analysis.  The function tries multiple
-    selectors inside and outside the iframe.
+
+def _try_click_turnstile(page: Any, *, humanized: bool = False) -> bool:
+    """Best-effort single click on a visible Turnstile checkbox/iframe.
+
+    Returns True once one target has been clicked so the caller does not
+    repeatedly click multiple overlapping widgets or re-click on every poll.
+    When CloakBrowser's built-in ``humanize`` layer is active, let it drive a
+    single smooth Bezier trajectory instead of stacking our waypoint simulation.
     """
     def _humanised_click(locator: Any) -> bool:
         """Move to the element then click with a short random delay."""
@@ -345,39 +373,43 @@ def _try_click_turnstile(page: Any) -> None:
                 return False
             cx = box["x"] + box["width"] / 2 + random.uniform(-3, 3)
             cy = box["y"] + box["height"] / 2 + random.uniform(-3, 3)
-            _simulate_mouse_movement(page, cx, cy)
-            time.sleep(random.uniform(0.05, 0.2))
+            if not humanized:
+                _simulate_mouse_movement(page, cx, cy)
+                time.sleep(random.uniform(0.05, 0.2))
             page.mouse.click(cx, cy)
             return True
         except Exception:
             return False
 
-    # Try inside the Turnstile iframe.
+    # Prefer an explicit checkbox inside the Turnstile iframe, then the iframe
+    # itself, then an outer widget container — stopping after one click.
     try:
         iframe_locator = page.locator("iframe[src*='challenges.cloudflare.com']")
         if iframe_locator.count():
-            # Click the iframe element itself (the checkbox is often the
-            # whole iframe area in managed mode).
-            if not _humanised_click(iframe_locator.first):
-                iframe_locator.first.click(timeout=2000, force=True)
-            # Also try reaching inside the frame for an explicit checkbox.
             try:
                 frame = page.frame_locator("iframe[src*='challenges.cloudflare.com']")
                 checkbox = frame.locator("input[type='checkbox'], .mark, #challenge-stage, .ctp-checkbox-label")
                 if checkbox.count():
                     checkbox.first.click(timeout=2000, force=True)
+                    return True
             except Exception:
                 pass
+            if _humanised_click(iframe_locator.first):
+                return True
+            iframe_locator.first.click(timeout=2000, force=True)
+            return True
     except Exception:
         pass
-    # Some pages render the Turnstile widget outside an iframe as a div.
     try:
         widget = page.locator("#turnstile-wrapper, .cf-turnstile, [data-sitekey]")
         if widget.count() and widget.first.is_visible():
-            if not _humanised_click(widget.first):
-                widget.first.click(timeout=2000, force=True)
+            if _humanised_click(widget.first):
+                return True
+            widget.first.click(timeout=2000, force=True)
+            return True
     except Exception:
         pass
+    return False
 
 
 def _goto(page: Any, url: str, config: dict[str, Any]) -> Any:
@@ -1173,10 +1205,21 @@ _page_session_generation: dict[int, int] = {}
 
 def _write_private_json(path: Path, temporary: Path, data: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as output:
-        output.write(data)
-    temporary.chmod(0o600)
-    temporary.replace(path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{temporary.name}.", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        tmp_path.chmod(0o600)
+        tmp_path.replace(path)
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _save_session(page: Any, config: dict[str, Any]) -> None:
@@ -1330,20 +1373,39 @@ def login_from_homepage(page: Any, config: dict[str, Any]) -> None:
     submit_selector = str(config["selectors"].get("login_submit", "#form-login button[type='submit'], #form-login input[type='submit'], #btn-login"))
     totp_selector = str(config["selectors"].get("totp", "#input-2sa, input[name='twoStepAuth'], input[name='otp'], input[name='code']"))
     try:
-        user_field = frame.locator(username_selector).first
-        pass_field = frame.locator(password_selector).first
-        user_field.wait_for(state="visible", timeout=timeout)
-        pass_field.wait_for(state="visible", timeout=timeout)
-        user_field.fill(username)
-        pass_field.fill(password)
-        totp_field = frame.locator(totp_selector).first
-        if totp_secret and totp_field.count() and totp_field.is_visible():
-            totp_field.fill(_totp_code(totp_secret))
-        frame.locator(submit_selector).first.click()
+        with _suppress_page_screenshots(page):
+            user_field = frame.locator(username_selector).first
+            pass_field = frame.locator(password_selector).first
+            submit_btn = frame.locator(submit_selector).first
+            user_field.wait_for(state="visible", timeout=timeout)
+            pass_field.wait_for(state="visible", timeout=timeout)
+            submit_btn.wait_for(state="visible", timeout=timeout)
+            user_field.fill(username)
+            pass_field.fill(password)
+            totp_field = frame.locator(totp_selector).first
+            if totp_secret and totp_field.count() and totp_field.is_visible():
+                totp_field.fill(_totp_code(totp_secret))
     except Exception as exc:
-        raise CannotConfirm("Homepage login form layout is not recognized or could not be submitted") from exc
+        # Drop Playwright's raw exception cause: fill() call logs can include
+        # the typed password or live TOTP code.
+        raise CannotConfirm(
+            f"Homepage login form layout is not recognized or could not be filled ({type(exc).__name__})"
+        ) from None
 
-    page.wait_for_timeout(1000)
+    try:
+        with _suppress_page_screenshots(page):
+            submit_btn.click()
+    except Exception as exc:
+        # Bahamut's login iframe often closes/detaches or reloads the parent
+        # page immediately upon login (or TOTP auto-submits), causing Playwright
+        # (especially with CloakBrowser humanize) to raise Error even though the
+        # login succeeded. Proceed to verify authentication instead of failing.
+        LOG.info(
+            "Login submit click ended with %s (iframe likely closed after submit); verifying authentication",
+            type(exc).__name__,
+        )
+
+    page.wait_for_timeout(1500)
     try:
         _authenticated_thread_page(page, config)
     except (RateLimited, AntiBotChallenge):
@@ -1449,8 +1511,63 @@ def _new_context(browser: Any, config: dict[str, Any], *, use_session: bool = Tr
         try:
             return browser.new_context(storage_state=storage_state, **options)
         except Exception as exc:
-            LOG.warning("Could not load configured storage_state; attempting homepage login: %s", exc)
+            LOG.warning("Could not load configured storage_state; attempting homepage login: %s", _redact_proxy_credentials(str(exc)))
     return browser.new_context(**options)
+
+
+BROWSER_ENGINES = frozenset({"chrome", "cloakbrowser"})
+CLOAKBROWSER_HUMAN_PRESETS = frozenset({"default", "careful"})
+CLOAKBROWSER_RELEASE_CHANNELS = frozenset({"stable", "preview"})
+
+
+def browser_engine(config: dict[str, Any]) -> str:
+    """Return configured browser engine ('chrome' or 'cloakbrowser')."""
+    engine = str((config.get("browser") or {}).get("engine", "chrome")).strip().lower() or "chrome"
+    if engine not in BROWSER_ENGINES:
+        raise ConfigError(f"[browser] engine must be one of: {', '.join(sorted(BROWSER_ENGINES))}")
+    return engine
+
+
+def _redact_proxy_credentials(text: str) -> str:
+    """Mask userinfo inside http(s)/socks5 proxy URLs before logging or alerting."""
+    return re.sub(r"((?:https?|socks5h?)://)([^/@\s]+)@", r"\1***@", str(text))
+
+
+def parse_proxy_url(
+    server: str,
+    username: str = "",
+    password: str = "",
+    *,
+    allow_socks5_auth: bool = False,
+) -> dict[str, str]:
+    """Parse a proxy URL and optional explicit credentials into Playwright's proxy dict."""
+    raw = str(server).strip()
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme not in {"http", "https", "socks5"} or not parsed.hostname:
+        raise ConfigError("[browser] proxy must start with http://, https:// or socks5://")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ConfigError(f"[browser] proxy has an invalid port: {exc}") from exc
+    hostname = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    hostport = f"{hostname}:{port}" if port is not None else hostname
+    clean_server = urllib.parse.urlunsplit((parsed.scheme, hostport, parsed.path, parsed.query, ""))
+
+    effective_user = str(username).strip()
+    if effective_user:
+        effective_pass = str(password)
+    elif parsed.username is not None:
+        effective_user = urllib.parse.unquote(parsed.username)
+        effective_pass = urllib.parse.unquote(parsed.password or "")
+    else:
+        effective_user = ""
+        effective_pass = ""
+
+    if effective_user:
+        if parsed.scheme == "socks5" and not allow_socks5_auth:
+            raise ConfigError("Chrome cannot authenticate to a socks5 proxy; use an unauthenticated tunnel or an http proxy")
+        return {"server": clean_server, "username": effective_user, "password": effective_pass}
+    return {"server": clean_server}
 
 
 def browser_proxy(config: dict[str, Any]) -> dict[str, str] | None:
@@ -1462,16 +1579,74 @@ def browser_proxy(config: dict[str, Any]) -> dict[str, str] | None:
     server = str(config["browser"].get("proxy", "")).strip()
     if not server:
         return None
-    if urllib.parse.urlparse(server).scheme not in {"http", "https", "socks5"}:
-        raise ConfigError("[browser] proxy must start with http://, https:// or socks5://")
-    proxy = {"server": server}
     username = str(config["browser"].get("proxy_username", "")).strip()
-    if username:
-        if server.startswith("socks5://"):
-            raise ConfigError("Chrome cannot authenticate to a socks5 proxy; use an unauthenticated tunnel or an http proxy")
-        proxy["username"] = username
-        proxy["password"] = str(config["browser"].get("proxy_password", ""))
-    return proxy
+    password = str(config["browser"].get("proxy_password", ""))
+    return parse_proxy_url(
+        server,
+        username,
+        password,
+        allow_socks5_auth=(browser_engine(config) == "cloakbrowser"),
+    )
+
+
+def _cloakbrowser_launch_kwargs(config: dict[str, Any]) -> dict[str, Any]:
+    """Build keyword arguments for CloakBrowser launch functions."""
+    browser_cfg = config.get("browser") or {}
+    if str(browser_cfg.get("executable_path", "")).strip():
+        LOG.warning(
+            "Ignoring [browser] executable_path when engine = 'cloakbrowser'; "
+            "set CLOAKBROWSER_BINARY_PATH to override the CloakBrowser binary"
+        )
+    geoip = bool(browser_cfg.get("geoip", False))
+    explicit_locale = str(browser_cfg.get("locale", "")).strip()
+    explicit_timezone = str(browser_cfg.get("timezone", "")).strip()
+    default_tz = str((config.get("schedule") or {}).get("timezone", "Asia/Taipei"))
+    locale = explicit_locale or (None if geoip else "zh-TW")
+    timezone = explicit_timezone or (None if geoip else default_tz)
+
+    human_preset = str(browser_cfg.get("human_preset", "default")).strip().lower() or "default"
+    if human_preset not in CLOAKBROWSER_HUMAN_PRESETS:
+        raise ConfigError(
+            f"[browser] human_preset must be one of: {', '.join(sorted(CLOAKBROWSER_HUMAN_PRESETS))}"
+        )
+
+    release_channel = str(browser_cfg.get("cloakbrowser_release_channel", "")).strip().lower()
+    if release_channel and release_channel not in CLOAKBROWSER_RELEASE_CHANNELS:
+        raise ConfigError(
+            f"[browser] cloakbrowser_release_channel must be one of: {', '.join(sorted(CLOAKBROWSER_RELEASE_CHANNELS))}"
+        )
+
+    kwargs: dict[str, Any] = {
+        "headless": bool(browser_cfg.get("headless", True)),
+        "geoip": geoip,
+        "locale": locale,
+        "timezone": timezone,
+        "humanize": bool(browser_cfg.get("humanize", True)),
+        "human_preset": human_preset,
+    }
+    proxy = browser_proxy(config)
+    if proxy is not None:
+        kwargs["proxy"] = proxy
+    license_key = str(browser_cfg.get("cloakbrowser_license_key", "")).strip()
+    if license_key:
+        kwargs["license_key"] = license_key
+    browser_version = str(browser_cfg.get("cloakbrowser_version", "")).strip()
+    if browser_version:
+        kwargs["browser_version"] = browser_version
+    if release_channel:
+        kwargs["release_channel"] = release_channel
+    return kwargs
+
+
+def _new_cloakbrowser_context(browser: Any, config: dict[str, Any], *, use_session: bool = True):
+    """Create a CloakBrowser context without CDP locale/timezone/viewport overrides."""
+    storage_state = str(config["browser"].get("storage_state", "")).strip()
+    if use_session and storage_state and Path(storage_state).exists():
+        try:
+            return browser.new_context(storage_state=storage_state)
+        except Exception as exc:
+            LOG.warning("Could not load configured storage_state; attempting homepage login: %s", _redact_proxy_credentials(str(exc)))
+    return browser.new_context()
 
 
 def _prepare_profile(profile: str) -> None:
@@ -1771,12 +1946,72 @@ def chrome_executable(config: dict[str, Any]) -> str:
     raise CannotConfirm("Could not find Google Chrome; set [browser] executable_path")
 
 
+def _cloakbrowser_manual_login_launch(config: dict[str, Any]) -> tuple[list[str], dict[str, str] | None]:
+    """Build command line and env for a plain CloakBrowser window on the service's profile."""
+    try:
+        import cloakbrowser
+    except ImportError as exc:
+        raise CannotConfirm("The cloakbrowser Python package is required; run pip install -r requirements.txt") from exc
+
+    profile = profile_dir(config)
+    build_kwargs = _cloakbrowser_launch_kwargs(config)
+    build_kwargs["headless"] = False
+    build_kwargs.pop("humanize", None)
+    build_kwargs.pop("human_preset", None)
+
+    try:
+        from cloakbrowser.config import persistent_seed_args
+    except ImportError:
+        persistent_seed_args = None
+    if persistent_seed_args is not None:
+        seed_args = persistent_seed_args(profile, True, None)
+        if seed_args is not None:
+            build_kwargs["args"] = seed_args
+
+    build_launch_options = getattr(cloakbrowser, "build_launch_options", None)
+    if build_launch_options is None:
+        raise CannotConfirm(
+            "CloakBrowser >= 0.7.3 is required for --manual-login; run pip install -U 'cloakbrowser>=0.7.3'"
+        )
+
+    license_exc_type = getattr(cloakbrowser, "CloakBrowserLicenseError", None)
+    try:
+        opts = build_launch_options(**build_kwargs)
+    except Exception as exc:
+        if license_exc_type is not None and isinstance(exc, license_exc_type):
+            raise CannotConfirm(f"CloakBrowser license error: {_redact_proxy_credentials(str(exc))}") from exc
+        raise
+
+    raw_args = list(opts.get("args") or [])
+    command = [
+        opts["executable_path"],
+        *raw_args,
+        f"--user-data-dir={profile}",
+        "--password-store=basic",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    proxy = opts.get("proxy")
+    if isinstance(proxy, dict) and proxy.get("server") and not any(
+        arg == "--proxy-server" or arg.startswith("--proxy-server=") for arg in raw_args
+    ):
+        command.append(f"--proxy-server={proxy['server']}")
+        if proxy.get("bypass") and not any(
+            arg == "--proxy-bypass-list" or arg.startswith("--proxy-bypass-list=") for arg in raw_args
+        ):
+            command.append(f"--proxy-bypass-list={proxy['bypass']}")
+    command.append(str(config["thread"]["url"]))
+    return command, opts.get("env")
+
+
 def manual_login_command(config: dict[str, Any]) -> list[str]:
     """Command line for a plain Chrome window on the service's profile.
 
     --password-store=basic matches how Playwright launches Chrome; without it
     a desktop keyring encrypts the cookies and the service cannot read them.
     """
+    if browser_engine(config) == "cloakbrowser":
+        return _cloakbrowser_manual_login_launch(config)[0]
     command = [
         chrome_executable(config),
         f"--user-data-dir={profile_dir(config)}",
@@ -1802,14 +2037,51 @@ def manual_login(config: dict[str, Any]) -> None:
     profile = profile_dir(config)
     if not profile:
         raise ConfigError("--manual-login requires [browser] user_data_dir")
+    engine = browser_engine(config)
     with bump_lock(config):
         _prepare_profile(profile)
-        print(
-            "已開啟一般的 Chrome 視窗（使用服務的設定檔）。請在視窗中完成人機驗證並登入巴哈姆特，"
-            "確認能看到文章後關閉整個 Chrome 視窗。",
-            flush=True,
-        )
-        subprocess.run(manual_login_command(config), check=False)
+        if engine == "cloakbrowser":
+            command, env = _cloakbrowser_manual_login_launch(config)
+            print(
+                "已開啟 CloakBrowser 視窗（使用服務的設定檔）。請在視窗中完成人機驗證並登入巴哈姆特，"
+                "確認能看到文章後關閉整個瀏覽器視窗。",
+                flush=True,
+            )
+            proc = subprocess.run(command, env=env, check=False)
+            license_err = None
+            try:
+                from cloakbrowser.license import LICENSE_STATUS_FILE_ENV, license_error_for_code, read_denial_file
+            except ImportError:
+                license_error_for_code = None
+                read_denial_file = None
+                LICENSE_STATUS_FILE_ENV = "CLOAKBROWSER_LICENSE_STATUS_FILE"
+            if license_error_for_code is not None:
+                license_err = license_error_for_code(proc.returncode)
+                if license_err is None and env and read_denial_file is not None:
+                    denial_path = env.get(LICENSE_STATUS_FILE_ENV)
+                    if denial_path:
+                        denial_code = read_denial_file(denial_path)
+                        if denial_code is not None:
+                            license_err = license_error_for_code(denial_code)
+            if license_err is not None:
+                raise CannotConfirm(
+                    f"CloakBrowser license error: {_redact_proxy_credentials(str(license_err))}"
+                ) from license_err
+            if proc.returncode != 0:
+                raise CannotConfirm(
+                    f"CloakBrowser exited with status {proc.returncode}; manual login did not complete"
+                )
+        else:
+            print(
+                "已開啟一般的 Chrome 視窗（使用服務的設定檔）。請在視窗中完成人機驗證並登入巴哈姆特，"
+                "確認能看到文章後關閉整個 Chrome 視窗。",
+                flush=True,
+            )
+            proc = subprocess.run(manual_login_command(config), check=False)
+            if proc.returncode != 0:
+                raise CannotConfirm(
+                    f"Chrome exited with status {proc.returncode}; manual login did not complete"
+                )
         with chrome_page(config) as page:
             verify_profile_session(page, config)
         _write_login_pause(config, None)
@@ -1817,8 +2089,82 @@ def manual_login(config: dict[str, Any]) -> None:
 
 
 @contextmanager
+def _cloakbrowser_page(config: dict[str, Any], *, use_session: bool = True):
+    """Launch CloakBrowser, yield one page, and always close the browser/context."""
+    try:
+        import cloakbrowser
+    except ImportError as exc:
+        raise CannotConfirm("The cloakbrowser Python package is required; run pip install -r requirements.txt") from exc
+
+    kwargs = _cloakbrowser_launch_kwargs(config)
+    profile = profile_dir(config) if use_session else ""
+    handle = None
+    context = None
+    failed = False
+    license_exc_type = getattr(cloakbrowser, "CloakBrowserLicenseError", None)
+    try:
+        if profile:
+            _prepare_profile(profile)
+            if kwargs["headless"]:
+                LOG.warning("user_data_dir works best with headless = false (run under xvfb-run on a server)")
+            handle = cloakbrowser.launch_persistent_context(user_data_dir=profile, **kwargs)
+            page = handle.pages[0] if handle.pages else handle.new_page()
+        else:
+            handle = cloakbrowser.launch(**kwargs)
+            context = _new_cloakbrowser_context(handle, config, use_session=use_session)
+            page = context.new_page()
+        with _SESSION_LOCK:
+            _page_session_generation[id(page)] = _session_generation
+        try:
+            yield page
+        except Exception as exc:
+            _attach_error_report(exc, page, config)
+            raise
+        finally:
+            with _SESSION_LOCK:
+                _page_session_generation.pop(id(page), None)
+    except BaseException as exc:
+        failed = True
+        safe_msg = _redact_proxy_credentials(str(exc))
+        if license_exc_type is not None and isinstance(exc, license_exc_type):
+            wrapped = _transfer_error_report(exc, CannotConfirm(f"CloakBrowser license error: {safe_msg}"))
+            if safe_msg != str(exc):
+                raise wrapped from None
+            raise wrapped from exc
+        if "Executable doesn't exist" in str(exc) or "Failed to launch" in str(exc):
+            wrapped = _transfer_error_report(exc, CannotConfirm(f"Could not launch CloakBrowser: {safe_msg}"))
+            if safe_msg != str(exc):
+                raise wrapped from None
+            raise wrapped from exc
+        if safe_msg != str(exc):
+            raise _transfer_error_report(exc, CannotConfirm(f"CloakBrowser failed: {safe_msg}")) from None
+        raise
+    finally:
+        if context is not None:
+            try:
+                context.close()
+            except Exception as close_exc:
+                LOG.warning("Could not close CloakBrowser context: %s", _redact_proxy_credentials(str(close_exc)))
+        if handle is not None:
+            try:
+                handle.close()
+            except Exception as close_exc:
+                safe_close = _redact_proxy_credentials(str(close_exc))
+                if failed:
+                    LOG.warning("Could not close CloakBrowser handle: %s", safe_close)
+                else:
+                    if safe_close != str(close_exc):
+                        raise CannotConfirm(f"Could not close CloakBrowser: {safe_close}") from None
+                    raise
+
+
+@contextmanager
 def chrome_page(config: dict[str, Any], *, use_session: bool = True):
-    """Launch the system Chrome, yield one page, and always close the browser."""
+    """Launch the system Chrome (or CloakBrowser), yield one page, and always close the browser."""
+    if browser_engine(config) == "cloakbrowser":
+        with _cloakbrowser_page(config, use_session=use_session) as page:
+            yield page
+        return
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
@@ -1834,6 +2180,7 @@ def chrome_page(config: dict[str, Any], *, use_session: bool = True):
     profile = profile_dir(config) if use_session else ""
     with sync_playwright() as playwright:
         browser = None
+        failed = False
         try:
             if profile:
                 # One long-lived profile: cookies (the login and whatever a
@@ -1860,18 +2207,203 @@ def chrome_page(config: dict[str, Any], *, use_session: bool = True):
                 _page_session_generation[id(page)] = _session_generation
             try:
                 yield page
+            except Exception as exc:
+                _attach_error_report(exc, page, config)
+                raise
             finally:
                 with _SESSION_LOCK:
                     _page_session_generation.pop(id(page), None)
-        except Exception as exc:
+        except BaseException as exc:
+            failed = True
             if "Executable doesn't exist" in str(exc) or "Failed to launch" in str(exc):
-                raise CannotConfirm(
-                    "Could not launch system Google Chrome; install google-chrome-stable or set [browser] executable_path"
+                raise _transfer_error_report(
+                    exc,
+                    CannotConfirm(
+                        "Could not launch system Google Chrome; install google-chrome-stable or set [browser] executable_path"
+                    ),
                 ) from exc
+            safe_msg = _redact_proxy_credentials(str(exc))
+            if safe_msg != str(exc):
+                raise _transfer_error_report(exc, CannotConfirm(f"Browser failed: {safe_msg}")) from None
             raise
         finally:
             if browser is not None:
-                browser.close()
+                try:
+                    browser.close()
+                except Exception as close_exc:
+                    safe_close = _redact_proxy_credentials(str(close_exc))
+                    if failed:
+                        LOG.warning("Could not close Chrome cleanly: %s", safe_close)
+                    else:
+                        if safe_close != str(close_exc):
+                            raise CannotConfirm(f"Could not close Chrome: {safe_close}") from None
+                        raise
+
+
+def _human_scroll_to_locator(locator: Any) -> None:
+    """Best-effort scroll an element into view with a short natural pause."""
+    try:
+        locator.scroll_into_view_if_needed(timeout=5000)
+        time.sleep(random.uniform(0.25, 0.75))
+    except Exception:
+        pass
+
+
+def _normalize_editor_text(text: str) -> str:
+    """Normalize browser line endings while preserving spaces and line breaks."""
+    return "\n".join(line.rstrip() for line in str(text).replace("\r\n", "\n").replace("\r", "\n").split("\n")).strip()
+
+
+def _fill_iframe_editor_humanized(page: Any, editor_selector: str, body: str, *, humanized: bool) -> bool:
+    """Type into Bahamut's iframe editor like a user; return True when content matches."""
+    try:
+        frame = page.frame_locator(editor_selector)
+        # Prefer .editstyle explicitly; ".editstyle, body" with .first picks
+        # <body> first in document order when .editstyle is nested inside body.
+        edit_candidate = frame.locator(".editstyle")
+        if edit_candidate.count():
+            edit_box = edit_candidate.first
+        else:
+            edit_box = frame.locator("body").first
+        edit_box.click(timeout=5000)
+        focused = page.evaluate(
+            """
+            (editorSelector) => {
+              const iframe = document.querySelector(editorSelector);
+              const doc = iframe && iframe.contentDocument;
+              if (!doc) return false;
+              const edit = doc.getElementsByClassName('editstyle')[0] || doc.body;
+              const active = doc.activeElement;
+              return !!(edit && active && (active === edit || edit.contains(active)));
+            }
+            """,
+            editor_selector,
+        )
+        if not focused:
+            return False
+        page.keyboard.press("Control+a")
+        page.keyboard.press("Backspace")
+        lines = body.split("\n")
+        for index, line in enumerate(lines):
+            if index:
+                page.keyboard.press("Enter")
+            if line:
+                if humanized:
+                    page.keyboard.type(line)
+                else:
+                    page.keyboard.type(line, delay=random.randint(30, 75))
+        rendered = page.evaluate(
+            """
+            (editorSelector) => {
+              const iframe = document.querySelector(editorSelector);
+              const doc = iframe && iframe.contentDocument;
+              const edit = doc && (doc.getElementsByClassName('editstyle')[0] || doc.body);
+              return edit ? (edit.innerText || edit.textContent || '') : '';
+            }
+            """,
+            editor_selector,
+        )
+        return _normalize_editor_text(rendered) == _normalize_editor_text(body)
+    except Exception as exc:
+        LOG.debug("Humanized iframe typing unavailable; falling back to DOM fill: %s", exc)
+        return False
+
+
+def _reply_form_submit_button(page: Any, submit_selector: str):
+    """Find a visible submit button scoped to Bahamut's reply form (never an unrelated form)."""
+    form = page.locator("form[name='frm']")
+    if form.count():
+        scoped = _first_visible(form.first, submit_selector)
+        if scoped is not None:
+            return scoped
+    # Outside form[name='frm'], only trust explicit quick-post selectors (not generic button[type='submit']).
+    specific = ", ".join(
+        part.strip() for part in submit_selector.split(",")
+        if part.strip() and part.strip() != "button[type='submit']"
+    )
+    if specific:
+        return _first_visible(page, specific)
+    return None
+
+
+def _submit_reply(
+    page: Any,
+    config: dict[str, Any],
+    editor: Any,
+    submit: Any,
+    editor_selector: str,
+    body: str,
+) -> None:
+    """Scroll to the reply editor, type naturally, and submit once (never double-submit)."""
+    humanized = _is_cloakbrowser_humanized(config)
+    _human_scroll_to_locator(editor)
+    editor_tag = editor.evaluate("element => element.tagName")
+    _pace(config)
+    if editor_tag == "IFRAME":
+        if not _fill_iframe_editor_humanized(page, editor_selector, body, humanized=humanized):
+            page.evaluate(
+                """
+                ({editorSelector, value}) => {
+                  const iframe = document.querySelector(editorSelector);
+                  const doc = iframe && iframe.contentDocument;
+                  const edit = doc && (doc.getElementsByClassName('editstyle')[0] || doc.body);
+                  if (!edit) throw new Error('Bahamut iframe editor is not ready');
+                  edit.replaceChildren();
+                  value.split('\\n').forEach((line, index) => {
+                    if (index) edit.appendChild(doc.createElement('br'));
+                    edit.appendChild(doc.createTextNode(line));
+                  });
+                  edit.dispatchEvent(new Event('input', {bubbles: true}));
+                  edit.dispatchEvent(new Event('change', {bubbles: true}));
+                }
+                """,
+                {"editorSelector": editor_selector, "value": body},
+            )
+        submit_selector = str(
+            config["selectors"].get("post_submit", "[data-action='quick-post'], #quick-post, button[type='submit']")
+        )
+        scoped_submit = _reply_form_submit_button(page, submit_selector)
+        if scoped_submit is not None:
+            _human_scroll_to_locator(scoped_submit)
+            time.sleep(random.uniform(0.2, 0.5))
+            # Never fall back to form.submit() after attempting click(): Playwright
+            # can dispatch the click and then raise while waiting for navigation,
+            # which would submit the same bump twice. Let verification decide.
+            try:
+                scoped_submit.click()
+            except Exception as exc:
+                LOG.warning("Reply submit click ended with error; verifying from an independent page: %s", exc)
+            return
+        # Scoped quick-post button not present: verify Bahamut's reply form exists
+        # before submitting via the legacy form.submit() path.
+        page.evaluate(
+            """
+            (editorSelector) => {
+              const iframe = document.querySelector(editorSelector);
+              const doc = iframe && iframe.contentDocument;
+              const edit = doc && (doc.getElementsByClassName('editstyle')[0] || doc.body);
+              const form = document.forms.frm;
+              const target = form && form.elements.rtecontent;
+              if (!edit || !form || !target) throw new Error('Bahamut editor form is not ready');
+              target.value = typeof Bahacode === 'function' ? new Bahacode(edit).convert() : edit.innerHTML;
+              if (window.bahaRte) window.bahaRte.onpost = 1;
+              form.submit();
+            }
+            """,
+            editor_selector,
+        )
+    else:
+        if not submit:
+            raise CannotConfirm("Reply submit control layout is not recognized")
+        try:
+            editor.click()
+            time.sleep(random.uniform(0.15, 0.4))
+        except Exception:
+            pass
+        editor.fill(body)
+        _human_scroll_to_locator(submit)
+        time.sleep(random.uniform(0.2, 0.5))
+        submit.click()
 
 
 def inspect_and_maybe_bump(page: Any, config: dict[str, Any], now: datetime) -> str:
@@ -1924,50 +2456,7 @@ def inspect_and_maybe_bump(page: Any, config: dict[str, Any], now: datetime) -> 
     submit = _first_visible(page, submit_selector)
     if not editor:
         raise CannotConfirm("Reply editor layout is not recognized")
-    editor_tag = editor.evaluate("element => element.tagName")
-    _pace(config)
-    if editor_tag == "IFRAME":
-        page.evaluate(
-            """
-            ({editorSelector, value}) => {
-              const iframe = document.querySelector(editorSelector);
-              const doc = iframe && iframe.contentDocument;
-              const edit = doc && (doc.getElementsByClassName('editstyle')[0] || doc.body);
-              if (!edit) throw new Error('Bahamut iframe editor is not ready');
-              edit.replaceChildren();
-              value.split('\\n').forEach((line, index) => {
-                if (index) edit.appendChild(doc.createElement('br'));
-                edit.appendChild(doc.createTextNode(line));
-              });
-              edit.dispatchEvent(new Event('input', {bubbles: true}));
-              edit.dispatchEvent(new Event('change', {bubbles: true}));
-            }
-            """,
-            {"editorSelector": editor_selector, "value": body},
-        )
-        # The quick-reply controls are injected only after authentication. When
-        # their markup changes, submit the same form used by Bahamut's quickPost.
-        page.evaluate(
-            """
-            (editorSelector) => {
-              const iframe = document.querySelector(editorSelector);
-              const doc = iframe && iframe.contentDocument;
-              const edit = doc && (doc.getElementsByClassName('editstyle')[0] || doc.body);
-              const form = document.forms.frm;
-              const target = form && form.elements.rtecontent;
-              if (!edit || !form || !target) throw new Error('Bahamut editor form is not ready');
-              target.value = typeof Bahacode === 'function' ? new Bahacode(edit).convert() : edit.innerHTML;
-              if (window.bahaRte) window.bahaRte.onpost = 1;
-              form.submit();
-            }
-            """,
-            editor_selector,
-        )
-    else:
-        if not submit:
-            raise CannotConfirm("Reply submit control layout is not recognized")
-        editor.fill(body)
-        submit.click()
+    _submit_reply(page, config, editor, submit, editor_selector, body)
     try:
         page.wait_for_load_state("domcontentloaded", timeout=int(config["browser"].get("navigation_timeout_ms", 30000)))
     except PlaywrightTimeoutError:
@@ -1985,6 +2474,8 @@ def inspect_and_maybe_bump(page: Any, config: dict[str, Any], now: datetime) -> 
         wait = max(1, int(config["browser"].get("rate_limit_wait_seconds", 60)))
         LOG.warning("Reply submission hit Bahamut's rate limit; waiting %s seconds before verifying", wait)
         time.sleep(wait)
+    else:
+        time.sleep(random.uniform(1.0, 2.5))
     verification_page = page.context.new_page()
     try:
         verified_posts = collect_posts(verification_page, config, state, skip_seen=True)
@@ -2121,7 +2612,13 @@ def scheduled_due(now: datetime, config: dict[str, Any]) -> datetime:
 TELEGRAM_ALLOWED_HOSTS = {"api.telegram.org"}
 
 
-def _open_telegram_url(url: str, *, timeout: int, data: bytes | None = None) -> Any:
+def _open_telegram_url(
+    url: str,
+    *,
+    timeout: int,
+    data: bytes | None = None,
+    headers: dict[str, str] | None = None,
+) -> Any:
     """Open a Telegram URL after verifying it targets an allowlisted host over HTTPS.
 
     _replace_session builds its URL from a file_path returned by the Telegram
@@ -2131,8 +2628,379 @@ def _open_telegram_url(url: str, *, timeout: int, data: bytes | None = None) -> 
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "https" or parsed.hostname not in TELEGRAM_ALLOWED_HOSTS:
         raise RuntimeError(f"Refusing to request non-Telegram URL: {parsed.scheme}://{parsed.hostname}")
-    request = urllib.request.Request(url, data=data, method="POST" if data is not None else "GET")
+    request = urllib.request.Request(
+        url,
+        data=data,
+        headers=headers or {},
+        method="POST" if data is not None else "GET",
+    )
     return urllib.request.urlopen(request, timeout=timeout)  # noqa: S310 - host allowlisted above
+
+
+_SAFE_URL_QUERY_KEYS = frozenset({"bsn", "snA", "sn", "page"})
+_SENSITIVE_PAGES: set[int] = set()
+TELEGRAM_MAX_MESSAGE_CHARS = 4096
+TELEGRAM_MAX_CAPTION_CHARS = 1024
+TELEGRAM_MAX_PHOTO_BYTES = 10 * 1024 * 1024
+TELEGRAM_MAX_DOCUMENT_BYTES = 50 * 1024 * 1024
+
+
+@contextmanager
+def _suppress_page_screenshots(page: Any):
+    """Prevent screenshot capture while credentials/TOTP may be visible on the page."""
+    pid = id(page)
+    with _SESSION_LOCK:
+        _SENSITIVE_PAGES.add(pid)
+    try:
+        yield
+    finally:
+        with _SESSION_LOCK:
+            _SENSITIVE_PAGES.discard(pid)
+
+
+@dataclass
+class ErrorReport:
+    url: str = ""
+    title: str = ""
+    screenshot_png: bytes | None = None
+    dom_summary: str = ""
+    selector_matches: dict[str, dict[str, Any]] | None = None
+    body_excerpt: str = ""
+    engine: str = ""
+
+
+def _transfer_error_report(src: BaseException, dst: BaseException) -> BaseException:
+    report = getattr(src, "_error_report", None)
+    if isinstance(report, ErrorReport) and getattr(dst, "_error_report", None) is None:
+        try:
+            setattr(dst, "_error_report", report)
+        except Exception:
+            pass
+    return dst
+
+
+def _sanitize_url(url: str) -> str:
+    """Keep scheme, host, path and allowlisted Bahamut thread query keys; strip tokens/creds."""
+    cleaned = _redact_proxy_credentials(str(url or "").strip())
+    if not cleaned:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except Exception:
+        return cleaned
+    if not parsed.scheme or not parsed.netloc:
+        return cleaned
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    netloc = f"{host}:{port}" if port is not None else host
+    kept_pairs = [
+        (k, v) for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False)
+        if k in _SAFE_URL_QUERY_KEYS
+    ]
+    query = urllib.parse.urlencode(kept_pairs)
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, query, ""))
+
+
+def _redact_config_secrets(text: str, config: dict[str, Any] | None = None) -> str:
+    """Mask proxy credentials (raw + encoded) and any configured secrets before logging/uploading."""
+    redacted = _redact_proxy_credentials(text)
+    if not isinstance(config, dict):
+        return redacted
+    account = config.get("account") if isinstance(config.get("account"), dict) else {}
+    browser = config.get("browser") if isinstance(config.get("browser"), dict) else {}
+    telegram = config.get("telegram") if isinstance(config.get("telegram"), dict) else {}
+    secrets: list[str] = []
+    for raw in (
+        account.get("password"),
+        account.get("totp_secret"),
+        browser.get("proxy_password"),
+        browser.get("cloakbrowser_license_key"),
+        telegram.get("bot_token"),
+    ):
+        s = str(raw or "")
+        if len(s) >= 4:
+            secrets.append(s)
+    raw_proxy = str(browser.get("proxy", "")).strip()
+    if raw_proxy:
+        try:
+            parsed_proxy = parse_proxy_url(raw_proxy, allow_socks5_auth=True)
+            pw = str(parsed_proxy.get("password", ""))
+            if len(pw) >= 4:
+                secrets.append(pw)
+        except Exception:
+            pass
+    # Also redact URL-encoded forms of every secret before any truncation.
+    expanded: list[str] = []
+    for s in secrets:
+        expanded.append(s)
+        quoted = urllib.parse.quote(s, safe="")
+        if quoted != s and len(quoted) >= 4:
+            expanded.append(quoted)
+    for secret in sorted(set(expanded), key=len, reverse=True):
+        if secret in redacted:
+            redacted = redacted.replace(secret, "***")
+    return redacted
+
+
+def _capture_page_diagnostics(page: Any, config: dict[str, Any]) -> ErrorReport:
+    """Best-effort capture of safe structural DOM summary, selector matches, and screenshot."""
+    report = ErrorReport(engine=browser_engine(config) if isinstance(config.get("browser"), dict) else "")
+    try:
+        report.url = _sanitize_url(_redact_config_secrets(str(getattr(page, "url", "") or ""), config))
+    except Exception:
+        pass
+    try:
+        report.title = _redact_config_secrets(str(page.title()), config)[:200]
+    except Exception:
+        pass
+    with _SESSION_LOCK:
+        sensitive = id(page) in _SENSITIVE_PAGES
+    if not sensitive:
+        try:
+            raw_png = page.screenshot(type="png", full_page=False, timeout=5000)
+            if isinstance(raw_png, bytes) and raw_png:
+                report.screenshot_png = raw_png
+        except Exception:
+            pass
+    try:
+        body_text = _redact_config_secrets(str(page.locator("body").inner_text(timeout=3000)), config)
+        report.body_excerpt = " ".join(body_text.split())[:800]
+    except Exception:
+        pass
+    # Capture only safe structural attributes (tag, id, class, name, role, type,
+    # aria-label, data-action) — never <script>, onclick, hidden input values,
+    # data-tippy tokens, or href/src query parameters.
+    try:
+        dom_lines = page.evaluate(
+            """
+            () => {
+              const out = [];
+              const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_ELEMENT);
+              let node = walker.currentNode;
+              while (node && out.length < 300) {
+                const tag = (node.tagName || '').toLowerCase();
+                if (tag && tag !== 'script' && tag !== 'style' && tag !== 'noscript') {
+                  const id = node.id ? '#' + node.id : '';
+                  const cls = typeof node.className === 'string'
+                    ? node.className.trim().split(/\\s+/).filter(Boolean).slice(0, 4).map(c => '.' + c).join('')
+                    : '';
+                  const attrs = [];
+                  for (const attr of ['name', 'role', 'type', 'aria-label', 'data-action']) {
+                    const v = node.getAttribute && node.getAttribute(attr);
+                    if (v) attrs.push(attr + '=' + JSON.stringify(v.slice(0, 60)));
+                  }
+                  if (id || cls || attrs.length || ['form', 'iframe', 'button', 'input', 'textarea', 'section', 'main', 'dialog', 'time'].includes(tag)) {
+                    out.push(`<${tag}${id}${cls}${attrs.length ? ' ' + attrs.join(' ') : ''}>`);
+                  }
+                }
+                node = walker.nextNode();
+              }
+              return out.join('\\n');
+            }
+            """
+        )
+        if isinstance(dom_lines, str) and dom_lines.strip():
+            report.dom_summary = _redact_config_secrets(dom_lines, config)[:20_000]
+    except Exception:
+        pass
+    selectors = config.get("selectors") if isinstance(config.get("selectors"), dict) else {}
+    if selectors:
+        matches: dict[str, dict[str, Any]] = {}
+        for key, sel in selectors.items():
+            sel_str = str(sel or "").strip()
+            if not sel_str:
+                continue
+            try:
+                loc = page.locator(sel_str)
+                cnt = int(loc.count())
+                vis = bool(loc.first.is_visible()) if cnt > 0 else False
+                matches[str(key)] = {"count": cnt, "first_visible": vis}
+            except Exception as sel_exc:
+                matches[str(key)] = {"error": type(sel_exc).__name__}
+        if matches:
+            report.selector_matches = matches
+    return report
+
+
+def _attach_error_report(exc: BaseException, page: Any, config: dict[str, Any]) -> None:
+    if not isinstance(exc, Exception) or getattr(exc, "_error_report", None) is not None:
+        return
+    try:
+        setattr(exc, "_error_report", _capture_page_diagnostics(page, config))
+    except Exception:
+        pass
+
+
+def summarize_error_zh(
+    exc: Exception,
+    kind: str,
+    config: dict[str, Any] | None = None,
+    report: ErrorReport | None = None,
+    *,
+    retry_delay: int | None = None,
+) -> str:
+    """Build a concise Traditional Chinese summary of a failure for Telegram alerts."""
+    raw = _redact_config_secrets(str(exc), config)
+    lower = raw.lower()
+    hint = ""
+    if isinstance(exc, AntiBotChallenge):
+        headline = "觸發 Cloudflare 人機驗證阻擋"
+        if config and profile_dir(config):
+            hint = "建議在服務主機執行 --manual-login 親自通過驗證，或透過 /session 上傳新的 session"
+        else:
+            hint = "建議確認代理出口 IP 狀態，或透過 /session 上傳新的 session"
+    elif isinstance(exc, RateLimited) or "http 429" in lower or RATE_LIMIT_TITLE in raw:
+        headline = "觸發巴哈姆特 HTTP 429 限流（系統維修中）"
+        hint = "服務將自動冷卻後重試，無需立即介入" if retry_delay is not None else "請稍後再試"
+    elif "cloakbrowser license error" in lower:
+        headline = "CloakBrowser 授權金鑰異常或工作階段達上限"
+        hint = "請檢查服務帳號的 .cloakbrowser/license.key 或執行 python -m cloakbrowser login"
+    elif "could not launch" in lower or "executable doesn't exist" in lower:
+        headline = "瀏覽器啟動失敗（找不到執行檔或顯示環境異常）"
+        hint = "請檢查瀏覽器安裝、Xvfb（headless=false）或執行 deploy/install.sh check"
+    elif "another bump or cleanup is already running" in lower:
+        headline = "已有另一個頂文或清理程序正在執行"
+        hint = "等待目前工作完成後將自動重試" if retry_delay is not None else "請稍後再試"
+    elif kind == "layout" or any(w in lower for w in ("layout", "selector", "timestamp", "post containers", "editor", "submit", "樓層")):
+        headline = "巴哈姆特頁面結構或選擇器不匹配（可能已改版）"
+        hint = "請檢視附檔的 DOM 結構與選擇器匹配結果以更新 [selectors]"
+    elif kind == "auth" or any(w in lower for w in ("login", "cookie", "session", "authenticated", "登入")):
+        headline = "巴哈姆特登入狀態失效或自動登入失敗"
+        hint = "可透過 /session 上傳新 session，或檢查 [account] 帳密與 TOTP 設定"
+    elif "timeout" in lower:
+        headline = "頁面載入或操作逾時"
+        hint = "可能是網路／代理延遲或站方回應緩慢，服務將自動重試" if retry_delay is not None else "可能是網路／代理延遲，請稍後再試"
+    else:
+        headline = f"發生未預期錯誤（{type(exc).__name__}）"
+        hint = "詳細堆疊與頁面結構已整理於附檔，可供人工或 AI 排查"
+
+    lines = [
+        f"巴哈姆特自動頂文發生問題：{headline}",
+        f"類型：{NOTIFICATION_LABELS.get(kind, kind)}（{kind}）",
+    ]
+    thread_url = _sanitize_url(str(((config or {}).get("thread") or {}).get("url", "")).strip())
+    if thread_url:
+        lines.append(f"文章：{thread_url}")
+    if report is not None:
+        if report.url and report.url != thread_url:
+            lines.append(f"當下網址：{report.url}")
+        if report.title:
+            lines.append(f"頁面標題：{report.title}")
+    short_raw = raw if len(raw) <= 280 else raw[:277] + "..."
+    if short_raw:
+        lines.append(f"原因：{short_raw}")
+    if hint:
+        lines.append(f"建議：{hint}")
+    if retry_delay is not None:
+        lines.append(f"（同樣的問題今天不再重複通知，服務仍會重試，下次約 {int(retry_delay)} 秒後）")
+    return "\n".join(lines)
+
+
+def build_error_report_document(
+    exc: Exception,
+    kind: str,
+    summary_zh: str,
+    config: dict[str, Any] | None = None,
+    report: ErrorReport | None = None,
+    now: datetime | None = None,
+) -> str:
+    """Build a structured, sanitized Markdown diagnostic report for humans or AI assistants."""
+    ts = (now or datetime.now().astimezone()).isoformat()
+    engine = report.engine if (report and report.engine) else (
+        browser_engine(config) if isinstance((config or {}).get("browser"), dict) else "unknown"
+    )
+    raw_reason = _redact_config_secrets(str(exc), config)
+    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    safe_tb = _redact_config_secrets(tb, config)
+    raw_selectors = (config or {}).get("selectors") if isinstance((config or {}).get("selectors"), dict) else {}
+    safe_selectors = {str(k): _redact_config_secrets(str(v), config) for k, v in raw_selectors.items()}
+    safe_thread_url = _sanitize_url(str(((config or {}).get("thread") or {}).get("url", "")))
+
+    sections = [
+        "# Bahamut Auto Bump 錯誤診斷報告",
+        "",
+        "## 中文概要",
+        summary_zh,
+        "",
+        "## 基本資訊",
+        f"- 發生時間：`{ts}`",
+        f"- 錯誤類型：`{kind}`（{NOTIFICATION_LABELS.get(kind, kind)}）",
+        f"- 例外類別：`{type(exc).__name__}`",
+        f"- 瀏覽器引擎：`{engine}`",
+        f"- 目標文章：`{safe_thread_url}`",
+        f"- 發生網址：`{report.url if report else ''}`",
+        f"- 頁面標題：`{report.title if report else ''}`",
+        f"- 原始錯誤：`{raw_reason}`",
+        "",
+        "## 目前 [selectors] 設定",
+        "```json",
+        json.dumps(safe_selectors, ensure_ascii=False, indent=2),
+        "```",
+    ]
+    if report is not None and report.selector_matches:
+        sections += [
+            "",
+            "## 選擇器匹配診斷",
+            "```json",
+            json.dumps(report.selector_matches, ensure_ascii=False, indent=2),
+            "```",
+        ]
+    sections += [
+        "",
+        "## Traceback（已遮罩敏感資訊）",
+        "```text",
+        safe_tb.strip(),
+        "```",
+    ]
+    if report is not None and report.body_excerpt:
+        sections += [
+            "",
+            "## 頁面文字摘錄",
+            "```text",
+            report.body_excerpt,
+            "```",
+        ]
+    if report is not None and report.dom_summary:
+        sections += [
+            "",
+            "## 頁面結構摘要（僅保留安全標籤與屬性，無腳本或表單值）",
+            "```text",
+            report.dom_summary,
+            "```",
+        ]
+    return "\n".join(sections) + "\n"
+
+
+def _encode_multipart(
+    fields: dict[str, str],
+    file_field: str,
+    filename: str,
+    content: bytes,
+    content_type: str,
+) -> tuple[bytes, str]:
+    """Encode a multipart/form-data payload using the standard library."""
+    boundary = f"----BahamutAutoBump{uuid.uuid4().hex}"
+    chunks: list[bytes] = []
+    for name, value in fields.items():
+        chunks.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+            f"{value}\r\n".encode("utf-8")
+        )
+    safe_name = filename.replace('"', "_")
+    chunks.append(
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="{file_field}"; filename="{safe_name}"\r\n'
+        f"Content-Type: {content_type}\r\n\r\n".encode("utf-8")
+    )
+    chunks.append(content)
+    chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
 
 
 NOTIFICATION_LABELS = {
@@ -2218,25 +3086,142 @@ class TelegramNotifier:
             raise RuntimeError(str(payload))
         return payload
 
-    def send(self, kind: str, text: str) -> None:
+    def _api_multipart(
+        self,
+        method: str,
+        fields: dict[str, str],
+        file_field: str,
+        filename: str,
+        content: bytes,
+        content_type: str,
+    ) -> dict[str, Any]:
+        url = f"https://api.telegram.org/bot{self.token}/{method}"
+        body, header_ct = _encode_multipart(fields, file_field, filename, content, content_type)
+        with _open_telegram_url(url, timeout=30, data=body, headers={"Content-Type": header_ct}) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        if not payload.get("ok"):
+            raise RuntimeError(str(payload))
+        return payload
+
+    def send_error_report(
+        self,
+        kind: str,
+        exc: Exception,
+        *,
+        config: dict[str, Any] | None = None,
+        now: datetime | None = None,
+        retry_delay: int | None = None,
+        context_label: str = "",
+        respect_disabled: bool = True,
+    ) -> bool:
+        """Send a Chinese summary (+ screenshot & Markdown report in private chat) to admin.
+
+        Returns True if the summary was delivered (or the notification type is disabled),
+        False if delivery failed so the caller can retry notification on the next loop.
+        """
+        if respect_disabled and kind in self.disabled:
+            LOG.info("Telegram notification type %s is disabled", kind)
+            return True
+        cfg = config or self.config
+        report = getattr(exc, "_error_report", None)
+        if not isinstance(report, ErrorReport):
+            report = None
+        summary = summarize_error_zh(exc, kind, cfg, report, retry_delay=retry_delay)
+        if context_label:
+            summary = f"{context_label}\n{summary}"
+        prefixed = summary if summary.startswith("❌") else f"❌ {summary}"
+        if len(prefixed) > TELEGRAM_MAX_MESSAGE_CHARS:
+            prefixed = prefixed[: TELEGRAM_MAX_MESSAGE_CHARS - 3] + "..."
+        stamp = (now or datetime.now().astimezone()).strftime("%Y%m%d-%H%M%S")
+        is_group = str(self.admin_chat_id).startswith("-")
+
+        sent_summary = False
+        if (
+            not is_group
+            and report is not None
+            and report.screenshot_png
+            and len(report.screenshot_png) <= TELEGRAM_MAX_PHOTO_BYTES
+        ):
+            if len(prefixed) <= TELEGRAM_MAX_CAPTION_CHARS:
+                try:
+                    self._api_multipart(
+                        "sendPhoto",
+                        {"chat_id": self.admin_chat_id, "caption": prefixed},
+                        "photo",
+                        f"error-{stamp}.png",
+                        report.screenshot_png,
+                        "image/png",
+                    )
+                    sent_summary = True
+                except Exception as upload_exc:
+                    LOG.warning("Telegram error screenshot upload failed: %s", upload_exc)
+            else:
+                try:
+                    self._api_multipart(
+                        "sendPhoto",
+                        {"chat_id": self.admin_chat_id, "caption": "❌ 錯誤現場截圖（完整中文概要見下則訊息）"},
+                        "photo",
+                        f"error-{stamp}.png",
+                        report.screenshot_png,
+                        "image/png",
+                    )
+                except Exception as upload_exc:
+                    LOG.warning("Telegram error screenshot upload failed: %s", upload_exc)
+
+        if not sent_summary:
+            if respect_disabled:
+                sent_summary = self.send(kind, prefixed)
+            else:
+                sent_summary = self._command_reply(prefixed)
+
+        if not is_group:
+            try:
+                doc_text = build_error_report_document(exc, kind, summary, cfg, report, now=now)
+                doc_bytes = doc_text.encode("utf-8")
+                if len(doc_bytes) > TELEGRAM_MAX_DOCUMENT_BYTES:
+                    doc_bytes = doc_bytes[: TELEGRAM_MAX_DOCUMENT_BYTES - 32] + b"\n<!-- truncated -->\n"
+                self._api_multipart(
+                    "sendDocument",
+                    {
+                        "chat_id": self.admin_chat_id,
+                        "caption": "📎 詳細錯誤紀錄與 DOM 結構（已遮罩敏感資訊）",
+                    },
+                    "document",
+                    f"error-report-{stamp}.md",
+                    doc_bytes,
+                    "text/markdown; charset=utf-8",
+                )
+            except Exception as upload_exc:
+                LOG.warning("Telegram error report document upload failed: %s", upload_exc)
+        return sent_summary
+
+    def send(self, kind: str, text: str) -> bool:
         if kind in self.disabled:
             LOG.info("Telegram notification type %s is disabled", kind)
-            return
+            return True
         is_failure = kind in {"error", "auth", "layout", "system"}
         prefix = "✅" if kind == "success" else "❌" if is_failure else ""
         if prefix and not text.startswith(prefix):
             text = f"{prefix} {text}"
+        if len(text) > TELEGRAM_MAX_MESSAGE_CHARS:
+            text = text[: TELEGRAM_MAX_MESSAGE_CHARS - 3] + "..."
         chat_id = self.admin_chat_id if is_failure else self.target_chat_id
         try:
             self._api("sendMessage", {"chat_id": chat_id, "text": text})
+            return True
         except Exception as exc:
             LOG.warning("Telegram notification failed: %s", exc)
+            return False
 
-    def _command_reply(self, text: str) -> None:
+    def _command_reply(self, text: str) -> bool:
+        if len(text) > TELEGRAM_MAX_MESSAGE_CHARS:
+            text = text[: TELEGRAM_MAX_MESSAGE_CHARS - 3] + "..."
         try:
             self._api("sendMessage", {"chat_id": self.admin_chat_id, "text": text})
+            return True
         except Exception as exc:
             LOG.warning("Telegram command reply failed: %s", exc)
+            return False
 
     def _notification_menu(self) -> None:
         try:
@@ -2449,14 +3434,26 @@ class TelegramNotifier:
                     test_imported_session(self.config)
                     self._command_reply("Cookie/session 測試成功，巴哈姆特目前仍是登入狀態。")
                 except Exception as exc:
-                    self._command_reply(f"Cookie/session 測試失敗：{exc}")
+                    self.send_error_report(
+                        notification_kind(exc),
+                        exc,
+                        config=self.config,
+                        context_label="【Cookie/session 測試失敗】",
+                        respect_disabled=False,
+                    )
             elif name == "/test_login":
                 self._command_reply("收到，正在測試自動登入，大約需要一分鐘，完成後會回覆結果。")
                 try:
                     test_automatic_login(self.config)
                     self._command_reply("自動登入測試成功，已從巴哈姆特首頁登入。")
                 except Exception as exc:
-                    self._command_reply(f"自動登入測試失敗：{exc}")
+                    self.send_error_report(
+                        notification_kind(exc),
+                        exc,
+                        config=self.config,
+                        context_label="【自動登入測試失敗】",
+                        respect_disabled=False,
+                    )
             elif name in {"/set_message", "/set_bump_message"}:
                 try:
                     self._set_message(arg_text)
@@ -2517,11 +3514,16 @@ class FailureNotice:
     def __init__(self) -> None:
         self.last: tuple[str, str, str] | None = None
 
+    def is_duplicate(self, kind: str, reason: str, day: str) -> bool:
+        return (day, kind, notice_reason(reason)) == self.last
+
+    def record(self, kind: str, reason: str, day: str) -> None:
+        self.last = (day, kind, notice_reason(reason))
+
     def should_send(self, kind: str, reason: str, day: str) -> bool:
-        signature = (day, kind, notice_reason(reason))
-        if signature == self.last:
+        if self.is_duplicate(kind, reason, day):
             return False
-        self.last = signature
+        self.record(kind, reason, day)
         return True
 
     def reset(self) -> None:
@@ -2575,13 +3577,13 @@ def run_loop(config: dict[str, Any]) -> None:
         except Exception as exc:
             consecutive_failures += 1
             delay = _retry_delay_seconds(config, consecutive_failures)
-            LOG.warning("Unable to safely confirm today's status: %s; retrying in %s seconds", exc, int(delay))
+            safe_reason = _redact_config_secrets(str(exc), config)
+            LOG.warning("Unable to safely confirm today's status: %s; retrying in %s seconds", safe_reason, int(delay))
             kind = notification_kind(exc)
-            hint = ""
-            if isinstance(exc, AntiBotChallenge) and profile_dir(config):
-                hint = "\n處理方式：在服務主機執行 --manual-login，於一般 Chrome 視窗親自通過驗證後關閉視窗"
-            if failures.should_send(kind, str(exc), now.date().isoformat()):
-                notifier.send(kind, f"巴哈姆特自動頂文發生問題\n文章：{config['thread']['url']}\n類型：{kind}\n原因：{exc}{hint}\n（同樣的問題今天不再重複通知，服務仍會重試，下次約 {int(delay)} 秒後）")
+            day = now.date().isoformat()
+            if not failures.is_duplicate(kind, safe_reason, day):
+                if notifier.send_error_report(kind, exc, config=config, now=now, retry_delay=int(delay)):
+                    failures.record(kind, safe_reason, day)
             sleep_with_telegram(int(delay), notifier)
 
 
@@ -2623,14 +3625,16 @@ def main() -> int:
             run_loop(config)
         return 0
     except (ConfigError, CannotConfirm) as exc:
-        LOG.error("%s", exc)
+        safe_reason = _redact_config_secrets(str(exc), locals().get("config"))
+        LOG.error("%s", safe_reason)
         if notifier is not None:
-            notifier.send(notification_kind(exc), f"巴哈姆特自動頂文發生問題\n原因：{exc}")
+            notifier.send_error_report(notification_kind(exc), exc, config=locals().get("config"))
         return 2
-    except Exception:
-        LOG.exception("Unexpected failure; no bump was attempted unless submission was already verified")
+    except Exception as exc:
+        safe_tb = _redact_config_secrets(traceback.format_exc(), locals().get("config"))
+        LOG.error("Unexpected failure; no bump was attempted unless submission was already verified:\n%s", safe_tb)
         if notifier is not None:
-            notifier.send("system", "巴哈姆特自動頂文發生未預期錯誤，請查看服務日誌。")
+            notifier.send_error_report("system", exc, config=locals().get("config"))
         return 2
 
 

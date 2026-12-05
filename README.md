@@ -94,7 +94,7 @@ cd /opt/Bahamut-Auto-Bump && sudo -u bahamut-bump .venv/bin/python diagnose_acce
 sudo systemctl start bahamut-auto-bump
 ```
 
-純 HTTP 也拿到 `cf-mitigated: challenge` 表示 IP 被擋（設定了 http 代理時純 HTTP 也走代理，socks5 代理則是直連，報告的 `plain_http_via` 會註明）；只有 headless Chrome 被擋時可加 `--headed` 並以 `xvfb-run -a` 執行，比較一般 Chrome 是否能通過。
+純 HTTP 也拿到 `cf-mitigated: challenge` 表示 IP 被擋（設定了 http 代理時純 HTTP 也走代理，socks5 代理或受 `NO_PROXY` 影響時則會略過純 HTTP 探測以避免測到不同 IP，報告的 `plain_http_via` 會註明）；只有 headless Chrome 被擋時可加 `--headed` 並以 `xvfb-run -a` 執行，比較一般 Chrome 是否能通過。
 
 若伺服器已能正常使用帳密登入，可在設定檔提供帳號資料；也可以在有圖形介面與正常瀏覽器的電腦上手動登入並完成站方驗證，再匯出 Playwright session。匯出工具預設使用系統安裝的 Google Chrome Stable，不會下載或使用 Chromium for Testing：
 
@@ -128,16 +128,58 @@ homepage_url = "https://www.gamer.com.tw/"
 
 這個檔案含有登入 Cookie，不能提交 Git 或貼到聊天中。登入 Cookie 可能因 IP、瀏覽器指紋或有效期限而失效；若仍看到 `請稍候...`，代表 Cloudflare 擋的是這個 IP，轉移 session 也沒用，需等 IP 冷卻或改用 `browser.proxy` 換出口 IP。
 
+## CloakBrowser 模式（進階防偵測 Chromium）
+
+除了系統安裝的 Google Chrome Stable，本專案也支援 [CloakHQ/CloakBrowser](https://github.com/CloakHQ/CloakBrowser)（需 `cloakbrowser>=0.7.3`）。它在 Chromium C++ 原始碼層級修改指紋，並支援 `humanize` 真人滑鼠／鍵盤行為模擬、Linux `x86_64` / `arm64` 與**含帳密的 `socks5://` 代理**（不需要安裝 `google-chrome-stable`）。
+
+1. **安裝依賴**：`pip install -r requirements.txt` 會自動安裝 `cloakbrowser[geoip]>=0.7.3`（已包含 `geoip2` 與 `socksio`，支援 `geoip = true` 自動對齊出口 IP／WebRTC）。
+
+2. **取得授權金鑰**：首次啟動 CloakBrowser 會下載修補版 Chromium（約 200 MB，快取於 `~/.cloakbrowser/`），並需要免費或 Pro 金鑰：
+
+   - 本機測試或直接以目前使用者執行：
+
+     ```sh
+     cloakbrowser login
+     ```
+
+   - 若使用 systemd 服務（以 `bahamut-bump` 使用者執行，家目錄為 `/opt/Bahamut-Auto-Bump`），請**在 `/opt/Bahamut-Auto-Bump` 內建立 `.venv`**（不要直接複製本機 `.venv`，其腳本 shebang 會指向原路徑），再以服務帳號執行 `-m cloakbrowser login`，讓 `license.key` 與修補版 Chromium 快取保存在 `/opt/Bahamut-Auto-Bump/.cloakbrowser/`：
+
+     ```sh
+     sudo -u bahamut-bump -H /opt/Bahamut-Auto-Bump/.venv/bin/python -m cloakbrowser login
+     ```
+
+   - 亦可設定環境變數 `CLOAKBROWSER_LICENSE_KEY`，或在權限為 `600` 的 `config.toml` 中設定 `[browser] cloakbrowser_license_key`。
+
+3. **在 `config.toml` 啟用**：
+
+   ```toml
+   [browser]
+   engine = "cloakbrowser"
+   headless = true
+   humanize = true
+   human_preset = "default"   # 或 "careful"
+   geoip = false              # 設為 true 時會向外部 IP 查詢服務自動偵測時區與語系（即使未設 proxy 亦同）；顯式設定 locale/timezone 會覆寫之
+   ```
+
+4. **搭配設定檔與匯出 session**：
+   - 使用 `user_data_dir` 時，`python bahamut_auto_bump.py --config config.toml --manual-login` 會自動以 CloakBrowser 開啟同一個設定檔與 `.cloakbrowser-seed` 指紋種子。
+   - 若要匯出 session JSON，可用 `python export_bahamut_session.py --engine cloakbrowser --output bahamut-session.json`（支援 `--proxy` 與 `--geoip`，授權金鑰請先用 `cloakbrowser login` 或 `CLOAKBROWSER_LICENSE_KEY` 設定）。
+   - **安全提醒**：CloakBrowser 對含帳密的 `socks5://` 或 `http(s)://` 代理使用 Chromium 原生 `--proxy-server` 參數傳遞認證資訊；在多人共用的主機上，其他使用者可能從程序列表（`ps`）看到該代理參數。若使用 `engine = "chrome"` 搭配含帳密的 HTTP 代理執行 `--manual-login`，一般 Chrome 視窗只會帶入 `--proxy-server` 主機位址，需於視窗跳出時手動輸入代理帳密（`cloakbrowser` 則會自動帶入）。
+
 ## 安裝
 
-先確認 Linux 主機是 `amd64`，再安裝正式版 Google Chrome。Google 官方沒有提供 Linux `arm64` 的 Chrome Stable 套件；若 `dpkg --print-architecture` 顯示 `arm64`，需改用 x86_64 主機才能採用本方案。
+1. **若使用系統 Google Chrome 模式（`engine = "chrome"`）**：在 Debian/Ubuntu `amd64` 主機可依下列步驟安裝 Google Chrome Stable（其他架構或不想依賴系統 Chrome 時，請改用上方 CloakBrowser 模式）：
+
+   ```sh
+   dpkg --print-architecture
+   curl -LO https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+   sudo apt install ./google-chrome-stable_current_amd64.deb
+   google-chrome-stable --version
+   ```
+
+2. **建立虛擬環境與設定檔（Chrome 與 CloakBrowser 共用）**：
 
 ```sh
-dpkg --print-architecture
-curl -LO https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
-sudo apt install ./google-chrome-stable_current_amd64.deb
-google-chrome-stable --version
-
 python3 -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
@@ -185,7 +227,7 @@ after_bump_delay_seconds = 5
 
 若要先讓常駐服務只觀察、不刪除，保留 `dry_run = true`。腳本會攔截巴哈姆特頁面自己的 `pdel` 參數並檢查文章擁有權；每次刪除後再以該文的 `Co.php` 網址確認站方回覆「文章不存在或已被刪除」。無法取得樓層、文章編號、站方刪文參數或明確的刪除結果時會停止，不會猜測刪除網址。
 
-執行端固定使用系統安裝的正式 Google Chrome：
+執行端預設使用系統安裝的正式 Google Chrome（也可設 `engine = "cloakbrowser"` 改用 CloakBrowser）：
 
 ```toml
 [browser]
@@ -195,18 +237,30 @@ headless = true
 
 這只使用 Playwright Python API 控制已安裝的 Chrome，不需要也不應執行 `playwright install chromium`。伺服器沒有顯示服務時保持 `headless = true` 即可。
 
-## systemd 常駐服務
+## systemd 常駐服務與自動部署
+
+建議直接使用內附的自動部署與環境檢測腳本（完整說明與 Linux Windows 字型補裝指南見 [`deploy/README.md`](deploy/README.md)）：
+
+```sh
+bash deploy/install.sh check                    # 唯讀環境檢測（Python/.venv/Xvfb/Windows 字型/CloakBrowser 授權）
+sudo bash deploy/install.sh install --dry-run   # 預覽安裝計畫，不改動系統
+sudo bash deploy/install.sh install             # 首次安裝（自動依 headless 決定是否包裝 xvfb-run 1920x1080x24）
+sudo bash deploy/install.sh update --git-pull   # 先 0600 備份設定與狀態，再自動更新程式、套件與 unit 並重啟
+bash deploy/install.sh status                   # 查看服務狀態與近期日誌
+```
+
+若需手動安裝，請注意不要直接把本機 `.venv` 複製到 `/opt/Bahamut-Auto-Bump`，且不要對 `/opt/Bahamut-Auto-Bump` 執行含 `--delete` 的同步以免刪除既有設定或 profile；應只複製程式碼並就地以系統 Python 建立 `.venv`：
 
 ```sh
 sudo useradd --system --home /opt/Bahamut-Auto-Bump --shell /usr/sbin/nologin bahamut-bump
-sudo mkdir -p /opt/Bahamut-Auto-Bump
-sudo cp -a . /opt/Bahamut-Auto-Bump/
-sudo chown -R bahamut-bump:bahamut-bump /opt/Bahamut-Auto-Bump
+sudo install -d -o root -g bahamut-bump -m 1775 /opt/Bahamut-Auto-Bump
+sudo install -o root -g root -m 0755 bahamut_auto_bump.py diagnose_access.py export_bahamut_session.py /opt/Bahamut-Auto-Bump/
+sudo install -o root -g root -m 0644 requirements.txt config.example.toml bahamut-auto-bump.service /opt/Bahamut-Auto-Bump/
+sudo /usr/bin/python3 -m venv /opt/Bahamut-Auto-Bump/.venv
+sudo /opt/Bahamut-Auto-Bump/.venv/bin/pip install -r /opt/Bahamut-Auto-Bump/requirements.txt
 sudo install -m 0644 bahamut-auto-bump.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now bahamut-auto-bump.service
-systemctl status bahamut-auto-bump.service
-journalctl -u bahamut-auto-bump.service -f
 ```
 
 服務本身會依設定的 `schedule.time` 計算每日執行時間，再延後 0 到 `schedule.schedule_jitter_seconds`（預設 1800 秒）的隨機時間（同一天內固定）。若當天尚未能安全確認會重試：第一次等 `retry_interval_seconds`，之後每連續失敗一次加倍，最多 `retry_backoff_max_seconds`（預設 7200 秒），每次再加上 0 到 `retry_jitter_seconds`（預設 300 秒）的隨機時間；成功一次或用 `/session` 上傳新 session 後歸零，上傳後會立刻重試。`state.json` 記錄「今天已確認日期」，並在頂文送出、驗證與刪除舊頂文的過程中保存 `pending_bump` 進度。

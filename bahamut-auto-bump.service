@@ -6,9 +6,13 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/Bahamut-Auto-Bump
+# When [browser] headless = false on a headless server, install xvfb and wrap
+# ExecStart (deploy/install.sh does this automatically):
+#   ExecStart=/usr/bin/xvfb-run -a -s "-screen 0 1920x1080x24" /opt/Bahamut-Auto-Bump/.venv/bin/python /opt/Bahamut-Auto-Bump/bahamut_auto_bump.py --config /opt/Bahamut-Auto-Bump/config.toml
 ExecStart=/opt/Bahamut-Auto-Bump/.venv/bin/python /opt/Bahamut-Auto-Bump/bahamut_auto_bump.py --config /opt/Bahamut-Auto-Bump/config.toml
 Restart=always
 RestartSec=30
+TimeoutStopSec=60
 User=bahamut-bump
 NoNewPrivileges=true
 PrivateTmp=true

@@ -31,6 +31,9 @@ password = ""
 totp_secret = ""
 
 [browser]
+# "chrome" uses system Google Chrome Stable; "cloakbrowser" uses CloakHQ/CloakBrowser
+# (source-level C++ stealth Chromium, supports x86_64/arm64 and authenticated SOCKS5).
+engine = "chrome"
 headless = true
 navigation_timeout_ms = 30000
 # Bahamut answers request bursts with HTTP 429 "系統維修中". Space page loads
@@ -60,23 +63,34 @@ proxy = ""
 # Use the system-installed Google Chrome Stable. This does not use or download
 # Playwright's Chromium for Testing build.
 channel = "chrome"
-# Recommended: a Chrome profile kept between runs. The login and any
-# verification you passed by hand (python bahamut_auto_bump.py --manual-login)
-# stay in this profile, so the service returns as the same browser every day
-# instead of a blank one. Use headless = false with it (xvfb-run on a server):
-# headless Chrome identifies itself as "HeadlessChrome" and is a different
-# browser from the one you verified. Leave empty to use storage_state only.
+# Recommended: a browser profile kept between runs. Use a dedicated directory
+# when switching engines (e.g. "/opt/Bahamut-Auto-Bump/cloakbrowser-profile"
+# for CloakBrowser, "/opt/Bahamut-Auto-Bump/chrome-profile" for Chrome).
+# The login and any verification you passed by hand (--manual-login) stay in
+# this profile, so the service returns as the same browser every day.
+# Use headless = false with it (xvfb-run -a -s "-screen 0 1920x1080x24" on a
+# server). Leave empty to use storage_state only.
 user_data_dir = ""
 # Optional authenticated Playwright storage state. It is preferred when valid;
 # an expired or missing file falls back to the homepage login flow. With
 # user_data_dir set it is imported whenever the profile is signed out (Chrome
 # drops cookies without an expiry on exit) and rewritten after every verified
 # run; a file that did not sign in is skipped until it is replaced (/session).
-storage_state = "/opt/Bahamut-Auto-Bump/bahamut-session.json"
+storage_state = "bahamut-session.json"
 # Homepage used for automatic login. Do not replace this with login.php.
 homepage_url = "https://www.gamer.com.tw/"
-# Optional explicit path instead of channel detection:
+# Optional explicit path instead of channel detection (chrome engine only):
 # executable_path = "/usr/bin/google-chrome-stable"
+#
+# CloakBrowser options (used when engine = "cloakbrowser"):
+# humanize = true                     # realistic mouse curves, typing rhythm, scrolling
+# human_preset = "default"            # "default" or "careful"
+# geoip = true                        # resolve egress IP for WebRTC spoofing (queries external IP services even without proxy; set explicit locale/timezone below to keep Taiwan locale/tz while spoofing WebRTC IP)
+# locale = "zh-TW"                    # override locale (default "zh-TW", or auto when geoip = true and omitted)
+# timezone = "Asia/Taipei"            # override IANA timezone (default [schedule].timezone, or auto when geoip = true and omitted)
+# cloakbrowser_license_key = ""       # or set CLOAKBROWSER_LICENSE_KEY / run `python -m cloakbrowser login`
+# cloakbrowser_version = ""           # optional exact Chromium version pin
+# cloakbrowser_release_channel = ""   # optional "stable" or "preview"
 
 [schedule]
 timezone = "Asia/Taipei"
