@@ -45,6 +45,10 @@ class CannotConfirm(RuntimeError):
     """Raised whenever the page state is not safe enough to make a decision."""
 
 
+class ThreadLayoutError(CannotConfirm):
+    """A missing thread layout must not invalidate a session or trigger a login."""
+
+
 class RateLimited(CannotConfirm):
     """Bahamut kept answering with its HTTP 429 page; not an auth or layout problem."""
 
@@ -67,6 +71,15 @@ def is_bump_text(text: str, template: str) -> bool:
     parts = ["".join(part.split()) for part in template.split("{timestamp}")]
     pattern = r"\d{4}-\d{2}-\d{2}\d{2}:\d{2}:\d{2}UTC\+8".join(map(re.escape, parts))
     return re.fullmatch(pattern, "".join(text.split())) is not None
+
+
+def _post_selector(config: dict[str, Any]) -> str:
+    # Installed configs still contain the old default. Preserve custom selectors.
+    legacy = "#BH-master > section[id^='post_'] .c-post"
+    selector = str(config["selectors"].get("post_selector", legacy))
+    if selector == legacy:
+        return ":is(#BH-master, .main-container__center) > section[id^='post_'] .c-post"
+    return selector
 
 
 def load_config(path: Path) -> dict[str, Any]:
@@ -114,6 +127,7 @@ def load_config(path: Path) -> dict[str, Any]:
             raise ConfigError(
                 f"[browser] cloakbrowser_release_channel must be one of: {', '.join(sorted(CLOAKBROWSER_RELEASE_CHANNELS))}"
             )
+    data["selectors"]["post_selector"] = _post_selector(data)
     data.setdefault("cleanup", {})
     return data
 
@@ -451,7 +465,7 @@ def _navigate_to_last_page(page: Any, config: dict[str, Any]) -> None:
     if len(urls) <= current_page:
         return
     _goto(page, urls[-1], config)
-    selector = str(config["selectors"].get("post_selector", "#BH-master > section[id^='post_'] .c-post"))
+    selector = _post_selector(config)
     try:
         page.locator(selector).first.wait_for(
             state="attached", timeout=int(config["browser"].get("navigation_timeout_ms", 30000))
@@ -461,7 +475,7 @@ def _navigate_to_last_page(page: Any, config: dict[str, Any]) -> None:
 
 
 def latest_post_timestamp(page: Any, config: dict[str, Any], now: datetime) -> datetime:
-    selector = str(config["selectors"].get("post_selector", "#BH-master > section[id^='post_'] .c-post"))
+    selector = _post_selector(config)
     time_selector = str(config["selectors"].get("post_time_selector", "time[datetime], .edittime, .c-post__header time"))
     try:
         result = page.locator(selector).evaluate_all(
@@ -526,7 +540,7 @@ def _read_current_page_posts(page: Any, config: dict[str, Any], *, first_page: b
     anything that is not a readable thread page.
     """
     timeout = int(config["browser"].get("navigation_timeout_ms", 30000))
-    selector = str(config["selectors"].get("post_selector", "#BH-master > section[id^='post_'] .c-post"))
+    selector = _post_selector(config)
     time_selector = str(config["selectors"].get("post_time_selector", ".edittime"))
     content_selector = str(config["selectors"].get("post_content_selector", ".c-article__content"))
     template = str(config["thread"].get("content_template", DEFAULT_TEMPLATE))
@@ -540,8 +554,10 @@ def _read_current_page_posts(page: Any, config: dict[str, Any], *, first_page: b
             if _challenged(page) and not _wait_for_challenge(page, config, "the thread scan"):
                 raise _challenge_error(page, "the thread scan")
             if posts_locator.count() == 0:
-                if page.locator("#BH-master").count() == 0:
-                    raise CannotConfirm(f"Thread page layout is missing at {page.url}; title={title!r}")
+                if page.locator("section[id^='post_']").count() or not page.locator(
+                    "#BH-master, .main-container__center > section[id^='disable_']"
+                ).count():
+                    raise ThreadLayoutError(f"Thread page layout is missing at {page.url}; title={title!r}")
                 page_number = urllib.parse.parse_qs(urllib.parse.urlparse(str(page.url)).query).get("page", ["?"])[0]
                 LOG.info("Thread page %s contains no posts after cleanup; continuing scan", page_number)
                 return []
@@ -652,7 +668,7 @@ def collect_posts(page: Any, config: dict[str, Any], state: dict[str, Any] | Non
     is read once and recorded. `state` may be None for a one-off scan.
     """
     timeout = int(config["browser"].get("navigation_timeout_ms", 30000))
-    selector = str(config["selectors"].get("post_selector", "#BH-master > section[id^='post_'] .c-post"))
+    selector = _post_selector(config)
     page.set_default_timeout(timeout)
     try:
         configured = urllib.parse.urlparse(str(config["thread"]["url"]))
@@ -760,7 +776,7 @@ def _delete_request(page: Any, sn: str) -> dict[str, str]:
 def delete_post(page: Any, config: dict[str, Any], post: PostInfo) -> None:
     # pdel is generated on thread pages and contains the current delete token.
     _goto(page, str(config["thread"]["url"]), config)
-    selector = str(config["selectors"].get("post_selector", "#BH-master > section[id^='post_'] .c-post"))
+    selector = _post_selector(config)
     page.locator(selector).first.wait_for(
         state="attached", timeout=int(config["browser"].get("navigation_timeout_ms", 30000))
     )
@@ -1073,19 +1089,21 @@ def _authenticated_thread_page(page: Any, config: dict[str, Any]) -> None:
     timeout = int(config["browser"].get("navigation_timeout_ms", 30000))
     _goto(page, str(config["thread"]["url"]), config)
     page.set_default_timeout(timeout)
-    top_login = _first_visible(
-        page,
-        str(config["selectors"].get(
-            "logged_out_selector",
-            "#BH-top-data a[href*='login.php'], a.main-nav__link[onclick*='requireLoginIframe'], a[onclick*='requireLoginIframe']",
-        )),
-    )
-    selector = str(config["selectors"].get("post_selector", "#BH-master > section[id^='post_'] .c-post"))
-    posts = page.locator(selector).count()
-    if top_login or not posts:
-        raise CannotConfirm(
-            "Bahamut session is expired or not authenticated"
-        )
+    logged_out_selector = str(config["selectors"].get(
+        "logged_out_selector",
+        "#BH-top-data a[href*='login.php'], a.main-nav__link[onclick*='requireLoginIframe'], a[onclick*='requireLoginIframe']",
+    ))
+    selector = _post_selector(config)
+    top_login = page.locator(logged_out_selector).filter(visible=True)
+    posts = page.locator(selector)
+    try:
+        posts.or_(top_login).first.wait_for(state="attached", timeout=timeout)
+    except Exception as exc:
+        raise ThreadLayoutError("Thread layout did not match post_selector or logged_out_selector") from exc
+    if top_login.count():
+        raise CannotConfirm("Bahamut session is expired or not authenticated")
+    if not posts.count():
+        raise ThreadLayoutError("Thread layout no longer matches post_selector")
 
 
 def verify_imported_session(page: Any, config: dict[str, Any]) -> None:
@@ -1097,7 +1115,7 @@ def verify_imported_session(page: Any, config: dict[str, Any]) -> None:
         raise CannotConfirm(f"Configured browser storage_state file does not exist: {storage_state}")
     try:
         _authenticated_thread_page(page, config)
-    except (RateLimited, AntiBotChallenge):
+    except (RateLimited, AntiBotChallenge, ThreadLayoutError):
         raise
     except CannotConfirm as exc:
         raise CannotConfirm(
@@ -1179,14 +1197,14 @@ def verify_profile_session(page: Any, config: dict[str, Any]) -> None:
     """
     try:
         _authenticated_thread_page(page, config)
-    except (RateLimited, AntiBotChallenge):
+    except (RateLimited, AntiBotChallenge, ThreadLayoutError):
         raise
     except CannotConfirm:
         if not _import_session_file(page, config):
             raise
         try:
             _authenticated_thread_page(page, config)
-        except (RateLimited, AntiBotChallenge):
+        except (RateLimited, AntiBotChallenge, ThreadLayoutError):
             raise
         except CannotConfirm:
             _reject_session_file(config)
@@ -1332,8 +1350,7 @@ def _totp_code(secret: str, now: float | None = None) -> str:
 
 
 def login_from_homepage(page: Any, config: dict[str, Any]) -> None:
-    """Open the public homepage, click its login link, then submit the iframe form."""
-    username, password, totp_secret = _account_credentials(config)
+    """Use the homepage login form only if needed, then verify on the thread."""
     timeout = int(config["browser"].get("navigation_timeout_ms", 30000))
     page.set_default_timeout(timeout)
     homepage = str(config["browser"].get("homepage_url", "https://www.gamer.com.tw/"))
@@ -1354,13 +1371,39 @@ def login_from_homepage(page: Any, config: dict[str, Any]) -> None:
         ))
         if ":has-text('登入')" not in trigger_selector:
             trigger_selector += ", a.main-nav__link:has-text('登入'), a:has-text('登入')"
-        trigger = page.locator(trigger_selector).first
-        try:
-            trigger.wait_for(state="visible", timeout=min(timeout, 10000))
-        except Exception:
-            trigger = _first_visible(page, trigger_selector)
-        if not trigger:
-            raise CannotConfirm("Homepage login button layout is not recognized")
+        member_selector = str(config["selectors"].get(
+            "homepage_member", "nav.main-nav .member__content .main-nav__profile",
+        ))
+        triggers = page.locator(trigger_selector).filter(visible=True)
+        member = page.locator(member_selector).filter(visible=True).first
+        triggers.or_(member).first.wait_for(state="visible", timeout=min(timeout, 10000))
+        # Guests also see a placeholder avatar. Ignore unrelated 登入 links outside the nav.
+        if member.is_visible():
+            triggers = triggers.and_(page.locator("nav.main-nav *"))
+    except CannotConfirm:
+        raise
+    except Exception as exc:
+        raise CannotConfirm("Homepage login button layout is not recognized") from exc
+
+    if triggers.first.is_visible():
+        _submit_homepage_login(page, config, triggers.first, timeout)
+    elif member.is_visible():
+        LOG.info("Homepage shows a member profile; verifying authentication on the thread")
+    else:
+        raise CannotConfirm("Homepage login button layout is not recognized")
+
+    try:
+        _authenticated_thread_page(page, config)
+    except (RateLimited, AntiBotChallenge, ThreadLayoutError):
+        raise
+    except CannotConfirm as exc:
+        raise CannotConfirm(f"Automatic homepage login failed: {exc}") from exc
+    _save_session(page, config)
+
+
+def _submit_homepage_login(page: Any, config: dict[str, Any], trigger: Any, timeout: int) -> None:
+    username, password, totp_secret = _account_credentials(config)
+    try:
         trigger.click()
         frame = _login_frame(page, config)
     except CannotConfirm:
@@ -1406,13 +1449,6 @@ def login_from_homepage(page: Any, config: dict[str, Any]) -> None:
         )
 
     page.wait_for_timeout(1500)
-    try:
-        _authenticated_thread_page(page, config)
-    except (RateLimited, AntiBotChallenge):
-        raise
-    except CannotConfirm as exc:
-        raise CannotConfirm(f"Automatic homepage login failed: {exc}") from exc
-    _save_session(page, config)
 
 
 LOGIN_PAUSE_KEY = "login_pause"
@@ -1469,7 +1505,7 @@ def authenticate(page: Any, config: dict[str, Any]) -> None:
         try:
             verify_profile_session(page, config)
             return
-        except (RateLimited, AntiBotChallenge):
+        except (RateLimited, AntiBotChallenge, ThreadLayoutError):
             raise
         except CannotConfirm as exc:
             LOG.warning("Chrome profile is not signed in; attempting homepage login: %s", exc)
@@ -1477,7 +1513,7 @@ def authenticate(page: Any, config: dict[str, Any]) -> None:
         try:
             verify_imported_session(page, config)
             return
-        except (RateLimited, AntiBotChallenge):
+        except (RateLimited, AntiBotChallenge, ThreadLayoutError):
             raise
         except CannotConfirm as exc:
             LOG.warning("Imported session unavailable; attempting homepage login: %s", exc)
