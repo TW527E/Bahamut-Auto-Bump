@@ -1132,6 +1132,12 @@ class AntiBotBehaviorAndDeployTests(unittest.TestCase):
                 self._raise_on_click = raise_on_click
                 self.first = self
 
+            def filter(self, *, visible):
+                return self
+
+            def or_(self, other):
+                return self if self.is_visible() else other
+
             def wait_for(self, state=None, timeout=None):
                 return None
 
@@ -1172,7 +1178,7 @@ class AntiBotBehaviorAndDeployTests(unittest.TestCase):
                 pass
 
             def locator(self, selector):
-                return _Field("trigger")
+                return _Field("trigger", visible="main-nav__profile" not in selector)
 
             def wait_for_timeout(self, ms):
                 self.waits.append(ms)

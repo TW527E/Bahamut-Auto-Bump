@@ -1073,19 +1073,19 @@ def _authenticated_thread_page(page: Any, config: dict[str, Any]) -> None:
     timeout = int(config["browser"].get("navigation_timeout_ms", 30000))
     _goto(page, str(config["thread"]["url"]), config)
     page.set_default_timeout(timeout)
-    top_login = _first_visible(
-        page,
-        str(config["selectors"].get(
-            "logged_out_selector",
-            "#BH-top-data a[href*='login.php'], a.main-nav__link[onclick*='requireLoginIframe'], a[onclick*='requireLoginIframe']",
-        )),
-    )
+    logged_out_selector = str(config["selectors"].get(
+        "logged_out_selector",
+        "#BH-top-data a[href*='login.php'], a.main-nav__link[onclick*='requireLoginIframe'], a[onclick*='requireLoginIframe']",
+    ))
     selector = str(config["selectors"].get("post_selector", "#BH-master > section[id^='post_'] .c-post"))
-    posts = page.locator(selector).count()
-    if top_login or not posts:
-        raise CannotConfirm(
-            "Bahamut session is expired or not authenticated"
-        )
+    top_login = page.locator(logged_out_selector).filter(visible=True)
+    posts = page.locator(selector)
+    try:
+        posts.or_(top_login).first.wait_for(state="attached", timeout=timeout)
+    except Exception as exc:
+        raise CannotConfirm("Could not verify session: thread posts and login link are missing") from exc
+    if top_login.count() or not posts.count():
+        raise CannotConfirm("Bahamut session is expired or not authenticated")
 
 
 def verify_imported_session(page: Any, config: dict[str, Any]) -> None:
@@ -1332,8 +1332,7 @@ def _totp_code(secret: str, now: float | None = None) -> str:
 
 
 def login_from_homepage(page: Any, config: dict[str, Any]) -> None:
-    """Open the public homepage, click its login link, then submit the iframe form."""
-    username, password, totp_secret = _account_credentials(config)
+    """Use the homepage login form only if needed, then verify on the thread."""
     timeout = int(config["browser"].get("navigation_timeout_ms", 30000))
     page.set_default_timeout(timeout)
     homepage = str(config["browser"].get("homepage_url", "https://www.gamer.com.tw/"))
@@ -1354,13 +1353,37 @@ def login_from_homepage(page: Any, config: dict[str, Any]) -> None:
         ))
         if ":has-text('登入')" not in trigger_selector:
             trigger_selector += ", a.main-nav__link:has-text('登入'), a:has-text('登入')"
-        trigger = page.locator(trigger_selector).first
-        try:
-            trigger.wait_for(state="visible", timeout=min(timeout, 10000))
-        except Exception:
-            trigger = _first_visible(page, trigger_selector)
-        if not trigger:
-            raise CannotConfirm("Homepage login button layout is not recognized")
+        member_selector = str(config["selectors"].get(
+            "homepage_member", "nav.main-nav .member__content .main-nav__profile",
+        ))
+        # The homepage keeps the login link in the DOM even when signed in.
+        trigger = page.locator(trigger_selector).filter(visible=True).first
+        member = page.locator(member_selector).filter(visible=True).first
+        trigger.or_(member).first.wait_for(state="visible", timeout=min(timeout, 10000))
+    except CannotConfirm:
+        raise
+    except Exception as exc:
+        raise CannotConfirm("Homepage login button layout is not recognized") from exc
+
+    if member.is_visible():
+        LOG.info("Homepage shows a member profile; verifying authentication on the thread")
+    elif trigger.is_visible():
+        _submit_homepage_login(page, config, trigger, timeout)
+    else:
+        raise CannotConfirm("Homepage login button layout is not recognized")
+
+    try:
+        _authenticated_thread_page(page, config)
+    except (RateLimited, AntiBotChallenge):
+        raise
+    except CannotConfirm as exc:
+        raise CannotConfirm(f"Automatic homepage login failed: {exc}") from exc
+    _save_session(page, config)
+
+
+def _submit_homepage_login(page: Any, config: dict[str, Any], trigger: Any, timeout: int) -> None:
+    username, password, totp_secret = _account_credentials(config)
+    try:
         trigger.click()
         frame = _login_frame(page, config)
     except CannotConfirm:
@@ -1406,13 +1429,6 @@ def login_from_homepage(page: Any, config: dict[str, Any]) -> None:
         )
 
     page.wait_for_timeout(1500)
-    try:
-        _authenticated_thread_page(page, config)
-    except (RateLimited, AntiBotChallenge):
-        raise
-    except CannotConfirm as exc:
-        raise CannotConfirm(f"Automatic homepage login failed: {exc}") from exc
-    _save_session(page, config)
 
 
 LOGIN_PAUSE_KEY = "login_pause"

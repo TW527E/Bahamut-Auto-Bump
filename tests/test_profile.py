@@ -1,5 +1,7 @@
+import importlib.util
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -122,6 +124,54 @@ class ProfileSessionTests(unittest.TestCase):
     def test_malformed_session_file_is_ignored(self):
         self.session.write_text("not json")
         self.assertFalse(mod._import_session_file(FakePage(), self.config))
+
+
+class HomepageSessionTests(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec("playwright"), "playwright not installed")
+    def test_hidden_login_and_visible_member_require_thread_verification(self):
+        chrome = shutil.which("google-chrome-stable") or shutil.which("google-chrome") or shutil.which("chromium")
+        if not chrome:
+            self.skipTest("Chrome or Chromium not installed")
+        homepage = "https://www.gamer.com.tw/"
+        thread = "https://forum.gamer.com.tw/C.php?bsn=1&snA=2"
+        pages = {
+            homepage: """
+                <nav class="main-nav">
+                  <a hidden class="main-nav__link" onclick="requireLoginIframe()">登入</a>
+                  <div class="member__content"><img class="main-nav__profile" width="24" height="24"></div>
+                </nav>""",
+            thread: """
+                <div id="BH-master"><section id="post_1"></section></div>
+                <script>setTimeout(() => document.querySelector('section').innerHTML =
+                    '<div class="c-post">Post</div>', 100)</script>""",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            session = Path(tmp) / "session.json"
+            cfg = {
+                "thread": {"url": thread},
+                "selectors": {},
+                "schedule": {"timezone": "Asia/Taipei", "state_file": str(Path(tmp) / "state.json")},
+                "browser": {
+                    "executable_path": chrome, "storage_state": str(session),
+                    "navigation_interval_seconds": 0, "navigation_jitter_seconds": 0,
+                    "navigation_timeout_ms": 2000,
+                },
+            }
+            with mod.chrome_page(cfg) as page:
+                page.route("**/*", lambda route: route.fulfill(
+                    content_type="text/html; charset=utf-8", body=pages.get(route.request.url, ""),
+                ))
+                mod.authenticate(page, cfg)
+                self.assertEqual(page.url, thread)
+                self.assertTrue(session.exists())
+
+                session.unlink()
+                pages[thread] = """
+                    <div id="BH-top-data"><a hidden href="login.php">登入</a><a href="login.php">登入</a></div>
+                    <div id="BH-master"><section id="post_1"><div class="c-post">Post</div></section></div>"""
+                with self.assertRaisesRegex(CannotConfirm, "not authenticated"):
+                    mod.authenticate(page, cfg)
+                self.assertFalse(session.exists())
 
 
 class ManualLoginTests(unittest.TestCase):
