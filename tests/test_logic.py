@@ -115,6 +115,14 @@ admin_chat_id = "1"
         config = self._load(self.MINIMAL + '\n[cleanup]\nenabled = true\n')
         self.assertEqual(config["cleanup"], {"enabled": True})
 
+    def test_old_post_selector_follows_current_default_but_custom_selector_is_preserved(self):
+        legacy = "#BH-master > section[id^='post_'] .c-post"
+        default = self._load(self.MINIMAL)["selectors"]["post_selector"]
+        self.assertIn(".main-container__center", default)
+        for supplied, expected in ((legacy, default), (".custom-post", ".custom-post")):
+            text = self.MINIMAL.replace("[selectors]", f'[selectors]\npost_selector = "{supplied}"')
+            self.assertEqual(self._load(text)["selectors"]["post_selector"], expected)
+
     def test_short_retry_interval_is_rejected(self):
         with self.assertRaises(Exception):
             self._load(self.MINIMAL.replace("retry_interval_seconds = 900", "retry_interval_seconds = 5"))

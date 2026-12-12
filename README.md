@@ -4,7 +4,9 @@ Linux 上以系統安裝的 Google Chrome Stable 每天檢查指定巴哈姆特�
 
 只要最新可見樓層的發文時間是今天，腳本就不再頂文。若無法確認登入狀態、頁面結構、發文時間或送出結果，腳本會停止當次操作，由常駐服務稍後重試。
 
-腳本優先使用有效的瀏覽器設定檔或 Playwright `storage_state`。若開啟首頁時已顯示會員頭像（`selectors.homepage_member`），腳本會直接回文章頁驗證。只有首頁未顯示頭像且登入入口可見時，才點擊入口並填寫帳號、密碼與選用的 TOTP。腳本不會直接導向 `login.php`。文章頁必須載入樓層且沒有可見的登入連結，才會保存登入狀態並繼續檢查。
+腳本優先使用有效的瀏覽器設定檔或 Playwright `storage_state`。訪客也會看到預設頭像，因此首頁導覽列的「登入」可見時，腳本會點擊入口並填寫帳號、密碼與選用的 TOTP，不會直接導向 `login.php`。若只有會員頭像可見，則直接回文章頁驗證。文章頁必須載入樓層且沒有可見的登入連結，才會保存登入狀態並繼續檢查。
+
+樓層選擇器同時支援新版 `.main-container__center` 和舊版 `#BH-master`。既有 `config.toml` 若沿用舊版預設值，載入時會自動套用新版選擇器，原檔和自訂選擇器都會保留。
 
 巴哈姆特會對短時間大量請求回應 HTTP 429「系統維修中｜請關閉頁面後稍後再試」，這頁沒有文章也沒有站方訊息。腳本每次換頁至少間隔 `browser.navigation_interval_seconds`（預設 3 秒）再加上 0 到 `browser.navigation_jitter_seconds`（預設 2 秒）的隨機時間，遇到 429 會等待 `rate_limit_wait_seconds`（預設 60 秒，每次重試遞增）後重試最多 `rate_limit_retries` 次，仍被限制才回報錯誤。
 
